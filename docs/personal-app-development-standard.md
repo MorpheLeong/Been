@@ -34,6 +34,7 @@ Current P rules include minimal explanatory copy, icon-first low-cost actions, r
 | E-05 | Record and preserve user worktree changes before implementation | E / `accepted` | Universal collaboration floor | Stop and report an unavoidable conflict |
 | E-06 | External dependencies/resources verify licence, maintenance, glyphs, attribution, and failure strategy | E / `accepted` | Universal; font, map, and resource choice | Apply fields relevant to the resource type |
 | E-07 | Gate blocking, risk owner, artifact traceability, and rollback are delivery contracts | E / `proposed` | This process; awaiting current Been validation | Owner decides acceptance after UI-U5 |
+| E-08 | Product components may not be replaced by development data; developer features stay separate, concentrated, and removable or hideable as one unit | E / `accepted` | Universal engineering floor; Been first-stay-card review and explicit owner decision | Developer annotations may sit near related content but never enter or rewrite the product component contract |
 | P-01 | Personal tools use minimal copy and icon-first UI; explain risk, recovery, and genuine ambiguity | P / `accepted` | Personal tools only; explicit owner statement | Reclassify for public products |
 | P-02 | A cheap, recoverable, non-core novelty may use a hidden gesture as its only entry | P / `accepted` | Personal tools; favourite-hold statement | Core/high-cost capabilities need a visible fallback |
 | P-03 | A few signature secondary actions may remain visible below the primary action | P / `accepted` | Personal tools; Map/Place library statement | Count and first-viewport space set by brief |
@@ -113,6 +114,7 @@ Sparse pages may use focus-building whitespace; dense forms do not stretch tasks
 - Compilation is not visual, gesture, font, map, or hardware acceptance.
 - Preserve existing user changes and record worktree state before implementation.
 - Every candidate standard has a state: `proposed`, `verified`, `accepted`, or `superseded`.
+- Confirmed product fields, layout, and interactions must not be replaced by instrumentation, confidence, sampling state, or other development data; any product-UI change requires explicit owner approval. Developer annotations, diagnostics, cleanup, forced recomputation, and other development features may appear beside related content, but they remain structurally separate from product components and settings, live in concentrated and traceable code, and can be hidden or removed together for a production build. Known risks must be fixed in the implementation rather than excused by delete, reset, or debugging escape hatches.
 
 ## 4. Been-specific contract (B)
 
