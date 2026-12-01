@@ -92,4 +92,29 @@ class JourneyDisplayCompositionTest {
     @Test fun independentMeaningfulStayAlwaysSeparatesJourneys() {
         assertEquals(3, compose(listOf(move("a", 0, 5), stay("shop", 5, 7), move("b", 7, 10))).size)
     }
+    @Test fun contextCaptionSeparatesIgnoredTimeFromSupportedMovement() {
+        val a = move("a", 0, 5); val hidden = stay("hidden", 5, 7); val b = move("b", 7, 14)
+        val event = compose(listOf(a, hidden, b), mapOf(hidden.id to edit(hidden))).single()
+        val text = journeyContextText(event)
+        assertTrue(text.contains("记录跨度14 分钟"))
+        assertTrue(text.contains("有定位支持12 分钟"))
+        assertTrue(text.contains("已忽略停留2 分钟"))
+        assertEquals(listOf(a, b), event.sources)
+    }
+    @Test fun endpointUnknownIsNotRenderedAsConfirmedWalkingOrMovingDuration() {
+        val source = move("endpoint", 0, 10, MotionType.UNKNOWN)
+        val endpoint = source.copy(coverageSpans = source.coverageSpans.map { it.copy(type = MovementCoverageType.ENDPOINT_INFERRED) })
+        assertTrue(movementLineText(endpoint).contains("方式待确认"))
+        assertTrue(movementLineText(endpoint).contains("时长未确定"))
+        assertFalse(movementLineText(endpoint).contains("步行"))
+        assertFalse(movementLineText(endpoint).contains("10 分钟"))
+    }
+    @Test fun partialRouteDoesNotClaimEntireEnvelopeAsMovingTime() {
+        val source = move("partial", 0, 10)
+        val partial = source.copy(coverageSpans = listOf(source.coverageSpans.single().copy(endUtcMillis = 3 * 60_000L),
+            source.coverageSpans.single().copy(id="unrecorded", startUtcMillis=3 * 60_000L, type=MovementCoverageType.ENDPOINT_INFERRED)))
+        assertTrue(movementTimingText(partial).contains("已记录移动3 分钟"))
+        assertTrue(movementTimingText(partial).contains("其余时长未确定"))
+        assertFalse(movementTimingText(partial).contains("10 分钟"))
+    }
 }
