@@ -1,5 +1,9 @@
 package com.bugchecking.app
 
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.ensureActive
+
 import android.Manifest
 import android.app.Activity
 import android.content.BroadcastReceiver
@@ -215,6 +219,9 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.core.content.ContextCompat
 import androidx.navigation.NavType
 import androidx.navigation.NavBackStackEntry
@@ -229,6 +236,8 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.time.LocalDate
+import java.time.ZoneId
 import android.location.Address
 import android.location.Geocoder
 import java.io.IOException
@@ -254,6 +263,10 @@ class MainActivity : ComponentActivity() {
     private val pendingShare = mutableStateOf<ImportSource?>(null)
     private val stateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == LifeTrackingCoordinator.ACTION_STATE_CHANGED) {
+                dataRevision.intValue++
+                return
+            }
             intent.getStringExtra(PassportBleService.EXTRA_STATE)?.let { bleState.value = it }
             bleConnected.value = intent.getBooleanExtra(PassportBleService.EXTRA_CONNECTED, false)
             if (intent.getBooleanExtra(PassportBleService.EXTRA_DATA_CHANGED, false)) dataRevision.intValue++
@@ -282,15 +295,25 @@ class MainActivity : ComponentActivity() {
             if (hasRequiredPermissions()) continuation?.invoke()
             else Toast.makeText(this, "需要附近设备和定位权限才能连接 Passport", Toast.LENGTH_LONG).show()
         }
-        val filter = IntentFilter(PassportBleService.STATE)
+        val filter = IntentFilter(PassportBleService.STATE).apply {
+            addAction(LifeTrackingCoordinator.ACTION_STATE_CHANGED)
+        }
         ContextCompat.registerReceiver(this, stateReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
         pendingShare.value = decodeShare(intent)
+        val startupDb = PassportDb.shared(this)
+        // Begin the same formal read before first composition; the latest-generation loader still
+        // owns publication and discards this result if a newer revision arrives.
+        val startupRevision = dataRevision.intValue
+        val startupStillCurrent = { dataRevision.intValue == startupRevision }
+        val startupSnapshot = lifecycleScope.async(Dispatchers.IO) { val ownerJob = coroutineContext[kotlinx.coroutines.Job]!!; runCatching {
+            readHomeUiSnapshot(startupDb, applicationContext, checkpoint = { ownerJob.ensureActive(); if (!startupStillCurrent()) throw ObsoleteHomeLoad() })
+        } }
         setContent {
             val context = LocalContext.current
-            val db = remember { PassportDb(context) }
+            val db = remember { startupDb }
             val windowSizeClass = calculateWindowSizeClass(this)
             PassportTheme {
-                PassportApp(db, bleState.value, bleConnected.value, dataRevision.intValue,
+                PassportApp(db, startupSnapshot, startupStillCurrent, bleState.value, bleConnected.value, dataRevision.intValue,
                     windowSizeClass.widthSizeClass,
                     { requestBlePermissions { connectOrOpenSettings() } },
                     { requestBlePermissions { requestSync() } },
@@ -396,6 +419,7 @@ private object Routes {
     const val PlaceDetail = "place-detail"
     const val TrackCreate = "track-create"
     const val TrackEdit = "track-edit"
+    const val StayEdit = "stay-edit"
     const val ChecklistImport = "checklist-import"
     const val QrEdit = "qr-edit"
     const val QrPresent = "qr-present"
@@ -408,7 +432,7 @@ private val DetailExitEasing = CubicBezierEasing(0.3f, 0f, 1f, 1f)
 private fun NavBackStackEntry.isSecondaryDestination(): Boolean {
     val route = destination.route.orEmpty()
     return route == Tab.Me.route || route == Routes.TrackMap || route == Routes.TrackFavorites ||
-        route == Routes.TrackCreate ||
+        route == Routes.TrackCreate || route.startsWith(Routes.StayEdit) ||
         route == Routes.ChecklistImport || route.startsWith(Routes.TrackEdit) ||
         route.startsWith(Routes.PlaceDetail) || route.startsWith(Routes.QrEdit) ||
         route.startsWith(Routes.QrPresent) || route.startsWith(Routes.AvatarCrop)
@@ -452,6 +476,8 @@ private fun NavGraphBuilder.detailComposable(
 @Composable
 private fun PassportApp(
     db: PassportDb,
+    startupSnapshot: kotlinx.coroutines.Deferred<Result<HomeUiSnapshot>>,
+    startupStillCurrent: () -> Boolean,
     bleState: String,
     bleConnected: Boolean,
     externalRevision: Int,
@@ -472,15 +498,94 @@ private fun PassportApp(
     var deviceStatusInitialized by remember { mutableStateOf(false) }
     val navController = rememberNavController()
     val appScope = rememberCoroutineScope()
+    val lifeRepository = remember(db) { LifeJourneyRepository(db) }
     val primaryPagerState = rememberPagerState(pageCount = { primaryNavigationTabs.size })
-    val destinations = remember(revision, externalRevision) { db.destinations() }
-    val qrs = remember(revision, externalRevision) { db.qrs() }
-    val tracks = remember(revision, externalRevision) { db.tracks() }
-    val savedPlaces = remember(revision, externalRevision) { db.savedPlaces() }
-    val profile = remember(revision, externalRevision) { db.profile() }
-    val volume = remember(revision, externalRevision) { db.soundVolume() }
-    val screenTimeout = remember(revision, externalRevision) { db.screenTimeoutSeconds() }
-    val refresh: () -> Unit = { revision++ }
+    var home by remember(db) { mutableStateOf(HomeLoadState()) }
+    val focusState = androidx.compose.runtime.rememberUpdatedState(trackFocusTarget)
+    val useStartupSnapshot = remember(db) { java.util.concurrent.atomic.AtomicBoolean(true) }
+    val homeLoader = remember(db) {
+        LatestHomeLoader(appScope,
+            read = { checkpoint ->
+                if (useStartupSnapshot.compareAndSet(true, false) && focusState.value == null) {
+                    awaitStartupHomeSnapshot(startupSnapshot, startupStillCurrent, checkpoint) {
+                        readHomeUiSnapshot(db, context, checkpoint, focusState.value, home.snapshot)
+                    }
+                } else readHomeUiSnapshot(db, context, checkpoint, focusState.value, home.snapshot)
+            },
+            publish = { home = HomeLoadState(it, loading = false) },
+            fail = { failure -> android.util.Log.e("BeenHomeLoad", "snapshot_failed", failure); home = home.copy(loading = false, failed = true) })
+    }
+    LaunchedEffect(revision, externalRevision, trackFocusTarget) { homeLoader.request() }
+    val loaded = home.snapshot
+    if (loaded == null) {
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+            // Static loading feedback avoids a continuously rendered frame loop during cold IO.
+            Text(if (home.failed) "轨迹暂未加载，请重试" else "正在加载轨迹", style = MaterialTheme.typography.bodyMedium)
+            if (home.failed) TextButton(onClick = { home = home.copy(loading = true, failed = false); homeLoader.request() }) { Text("重试") }
+        }
+        }
+        return
+    }
+    val destinations = loaded.destinations
+    val qrs = loaded.qrs
+    val tracks = loaded.tracks
+    val savedPlaces = loaded.places
+    val profile = loaded.profile
+    val volume = loaded.volume
+    val screenTimeout = loaded.timeout
+    val lifeSettings = loaded.settings
+    val lifeRuntimeState = loaded.runtime
+    val lifeSegments = loaded.segments
+    val stayRegions = loaded.regions
+    val stayUserEdits = loaded.edits
+    val refresh: () -> Unit = { revision++; homeLoader.request() }
+    if (home.failed) {
+        androidx.compose.ui.window.Popup(alignment = Alignment.TopCenter) {
+            androidx.compose.material3.Snackbar(action = {
+                TextButton(onClick = { home = home.copy(failed = false); homeLoader.request() }) { Text("重试") }
+            }) { Text("轨迹暂未更新，已保留上次记录") }
+        }
+    }
+    var resumedBefore by remember { mutableStateOf(false) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, lifeSettings.appMode, lifeSettings.passiveEnabled) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                if (lifeSettings.appMode == AppTrackingMode.LIFE_JOURNEY &&
+                    hasBackgroundLocation(context) && lifeSettings.passiveEnabled
+                ) {
+                    CaptureRecovery.schedule(context, "ui_resume")
+                }
+                if (resumedBefore) revision++ else resumedBefore = true
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    val passiveTrackingPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        if (LifeTrackingCoordinator.enablePassive(context)) {
+            refresh()
+            if (!hasBackgroundLocation(context)) {
+                openAppLocationSettings(context)
+                Toast.makeText(context, "请在系统设置中允许始终定位", Toast.LENGTH_LONG).show()
+            }
+        } else Toast.makeText(context, "未获得活动识别和定位权限；仍可继续手动打卡", Toast.LENGTH_LONG).show()
+    }
+    fun enablePassiveTracking() {
+        lifeRepository.setOnboardingSeen()
+        lifeRepository.setAppMode(AppTrackingMode.LIFE_JOURNEY)
+        passiveTrackingPermissionLauncher.launch(
+            buildList {
+                add(Manifest.permission.ACCESS_FINE_LOCATION)
+                add(Manifest.permission.ACCESS_COARSE_LOCATION)
+                if (Build.VERSION.SDK_INT >= 29) add(Manifest.permission.ACTIVITY_RECOGNITION)
+                if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
+            }.toTypedArray(),
+        )
+        refresh()
+    }
     val syncTrackName: (Long) -> Unit = { trackId ->
         ContextCompat.startForegroundService(
             context,
@@ -603,7 +708,7 @@ private fun PassportApp(
                         Tab.Me -> null
                     },
                     addContentDescription = when (settledTab) {
-                        Tab.Tracks -> "手动添加轨迹"
+                        Tab.Tracks -> "记录轨迹"
                         Tab.Checklist -> "添加到清单"
                         Tab.Qr -> "添加二维码"
                         Tab.Me -> "添加"
@@ -625,7 +730,18 @@ private fun PassportApp(
                                     else (tracks + target).sortedByDescending(TrackPoint::time)
                                 },
                                 focusTrackId = trackFocusTarget?.id,
+                                preparedTimeline = loaded.timeline,
+                                segments = lifeSegments,
+                                stayEdits = stayUserEdits,
+                                settings = lifeSettings,
                                 topContentPadding = topContentPadding,
+                                onEnablePassive = ::enablePassiveTracking,
+                                onDismissSuggestion = { lifeRepository.setOnboardingSeen(); refresh() },
+                                editStay = { stayId -> navController.navigate("${Routes.StayEdit}/$stayId") },
+                                correctMovement = { segment, motion ->
+                                    lifeRepository.correctMovement(segment, motion)
+                                    refresh()
+                                },
                                 edit = { navController.navigate("${Routes.TrackEdit}/${it.id}") },
                                 favorite = { track, tier ->
                                     runCatching { db.setTrackFavoriteTier(track.id, tier) }
@@ -662,12 +778,23 @@ private fun PassportApp(
                     onOpenMap = { navController.navigate(Routes.TrackMap) },
                     onOpenFavorites = { navController.navigate(Routes.TrackFavorites) },
                     onAdd = { navController.navigate(Routes.TrackCreate) },
-                    addContentDescription = "手动添加轨迹",
+                    addContentDescription = "记录轨迹",
                 ) { topContentPadding ->
                     TracksPage(
                         rows = tracks,
                         focusTrackId = trackFocusTarget?.id,
+                        preparedTimeline = loaded.timeline,
+                        segments = lifeSegments,
+                        stayEdits = stayUserEdits,
+                        settings = lifeSettings,
                         topContentPadding = topContentPadding,
+                        onEnablePassive = ::enablePassiveTracking,
+                        onDismissSuggestion = { lifeRepository.setOnboardingSeen(); refresh() },
+                        editStay = { stayId -> navController.navigate("${Routes.StayEdit}/$stayId") },
+                        correctMovement = { segment, motion ->
+                            lifeRepository.correctMovement(segment, motion)
+                            refresh()
+                        },
                         edit = { navController.navigate("${Routes.TrackEdit}/${it.id}") },
                         favorite = { track, tier ->
                             runCatching { db.setTrackFavoriteTier(track.id, tier) }
@@ -750,12 +877,64 @@ private fun PassportApp(
                         Toast.makeText(context, "亮屏时长已保存到手机", Toast.LENGTH_SHORT).show()
                     },
                     onDataImported = refresh,
+                    lifeSettings = lifeSettings,
+                    lifeRuntimeState = lifeRuntimeState,
+                    backgroundLocationReady = hasBackgroundLocation(context),
+                    healthPermissionReady = ContextCompat.checkSelfPermission(
+                        context,
+                        "android.permission.health.READ_ACTIVE_CALORIES_BURNED",
+                    ) == PackageManager.PERMISSION_GRANTED,
+                    onModeChanged = { mode ->
+                        lifeRepository.setAppMode(mode)
+                        if (mode == AppTrackingMode.MANUAL_CHECK_IN) {
+                            LifeTrackingCoordinator.disablePassive(context)
+                        } else if (hasBackgroundLocation(context)) {
+                            LifeTrackingCoordinator.enablePassive(context)
+                        }
+                        refresh()
+                    },
+                    onPassiveChanged = { enabled ->
+                        if (enabled) {
+                            if (!hasActivityRecognition(context)) {
+                                enablePassiveTracking()
+                            } else if (hasBackgroundLocation(context)) {
+                                LifeTrackingCoordinator.enablePassive(context)
+                                refresh()
+                            } else {
+                                lifeRepository.setPassiveEnabled(true)
+                                openAppLocationSettings(context)
+                                refresh()
+                            }
+                        } else {
+                            LifeTrackingCoordinator.disablePassive(context)
+                            refresh()
+                        }
+                    },
+                    onLocationPermissionChanged = { enabled ->
+                        if (enabled && !hasForegroundLocation(context)) enablePassiveTracking()
+                        else openAppLocationSettings(context)
+                    },
+                    onHealthPermissionChanged = {
+                        runCatching {
+                            context.startActivity(Intent("android.health.connect.action.HEALTH_HOME_SETTINGS"))
+                        }.onFailure { openAppLocationSettings(context) }
+                    },
+                    onDeleteTodayJourney = {
+                        lifeRepository.deleteDay(LocalDate.now())
+                        refresh()
+                    },
+                    onDeleteAllJourney = {
+                        LifeTrackingCoordinator.disablePassive(context)
+                        lifeRepository.deleteAllLifeJourneyData()
+                        refresh()
+                    },
                 )
             }
         }
         composable(route = Routes.TrackMap) {
             TrackMapScreen(
                 rows = tracks,
+                segments = lifeSegments,
                 onBack = { navController.popBackStack() },
                 onLocateInTracks = { track ->
                     trackFocusTarget = track
@@ -850,6 +1029,64 @@ private fun PassportApp(
                         db.updateTrackPlace(track.id, place)
                         syncTrackName(track.id)
                         refresh(); initialMapLink = null; navController.popBackStack()
+                    },
+                )
+            }
+        }
+        detailComposable(
+            route = "${Routes.StayEdit}/{segmentId}",
+            arguments = listOf(navArgument("segmentId") { type = NavType.StringType }),
+        ) { entry ->
+            val segmentId = entry.arguments?.getString("segmentId")
+            val segment = lifeSegments.firstOrNull { it.id == segmentId && it.kind == SegmentKind.STAY }
+            val region = segmentId?.let(stayRegions::get)
+            val existing = segmentId?.let(stayUserEdits::get)
+            if (segment == null || region == null) {
+                LaunchedEffect(Unit) { navController.popBackStack() }
+            } else {
+                val stayId = segment.id
+                val startedAt = segment.startUtcMillis
+                val latitude = region.centerLatitude
+                val longitude = region.centerLongitude
+                val accuracy = region.radiusMeters.toFloat()
+                val editable = TrackPoint(
+                    id = -kotlin.math.abs(stayId.hashCode().toLong()).coerceAtLeast(1L),
+                    requestId = "stay:$stayId", destinationId = null,
+                    name = existing?.name ?: region?.placeName ?: "停留",
+                    lat = existing?.latitude ?: latitude,
+                    lon = existing?.longitude ?: longitude,
+                    time = existing?.arrivalUtcMillis ?: startedAt,
+                    accuracy = existing?.accuracyMeters ?: accuracy,
+                    provider = existing?.provider ?: PlaceProvider.MANUAL,
+                    address = existing?.address, placeId = existing?.placeId,
+                    originalUrl = existing?.originalUrl, canonicalUrl = existing?.canonicalUrl,
+                    resolutionState = existing?.resolutionState ?: PlaceResolutionState.MANUAL_CONFIRMATION,
+                    entrySource = TrackEntrySource.MANUAL,
+                    stayDurationSeconds = existing?.stayDurationSeconds
+                        ?: segment?.takeUnless(JourneySegment::isOngoing)
+                            ?.let { (it.endUtcMillis - it.startUtcMillis).coerceAtLeast(0L) / 1000L },
+                )
+                ManualTrackEditorScreen(
+                    track = editable,
+                    onBack = { navController.popBackStack() },
+                    onDelete = {
+                        lifeRepository.suppressStay(segment, region)
+                        refresh()
+                        navController.popBackStack()
+                    },
+                    deleteDialogTitle = "忽略此自动停留？",
+                    deleteDialogDescription = "这条自动停留将从时间线隐藏，后续重算也不会重新出现。原始采样仍保留到清理期限。",
+                    deleteContentDescription = "忽略此自动停留",
+                    onSave = { draft ->
+                        lifeRepository.saveStayUserEdit(StayUserEdit(
+                            segmentId = stayId, name = draft.name, arrivalUtcMillis = draft.time,
+                            latitude = draft.latitude, longitude = draft.longitude, accuracyMeters = draft.accuracy,
+                            provider = draft.provider, address = draft.address, placeId = draft.placeId,
+                            originalUrl = draft.originalUrl, canonicalUrl = draft.canonicalUrl,
+                            resolutionState = draft.resolutionState, stayDurationSeconds = draft.stayDurationSeconds,
+                        ))
+                        refresh()
+                        navController.popBackStack()
                     },
                 )
             }
@@ -1399,6 +1636,16 @@ private fun ProfileSettingsPage(
     onVolumeSave: (Int) -> Unit,
     onScreenTimeoutSave: (Int) -> Unit,
     onDataImported: () -> Unit,
+    lifeSettings: LifeTrackingSettings,
+    lifeRuntimeState: LifeTrackingRuntimeState,
+    backgroundLocationReady: Boolean,
+    healthPermissionReady: Boolean,
+    onModeChanged: (AppTrackingMode) -> Unit,
+    onPassiveChanged: (Boolean) -> Unit,
+    onLocationPermissionChanged: (Boolean) -> Unit,
+    onHealthPermissionChanged: (Boolean) -> Unit,
+    onDeleteTodayJourney: () -> Unit,
+    onDeleteAllJourney: () -> Unit,
 ) {
     var nickname by remember(profile) { mutableStateOf(profile.nickname) }
     var bio by remember(profile) { mutableStateOf(profile.bio) }
@@ -1522,6 +1769,20 @@ private fun ProfileSettingsPage(
             }
         }
 
+        LifeJourneySettingsSection(
+            settings = lifeSettings,
+            runtimeState = lifeRuntimeState,
+            locationGranted = backgroundLocationReady,
+            healthConnected = healthPermissionReady,
+            onModeChanged = onModeChanged,
+            onPassiveChanged = onPassiveChanged,
+            onLocationPermissionChanged = onLocationPermissionChanged,
+            onHealthPermissionChanged = onHealthPermissionChanged,
+        )
+        LifeJourneyDeveloperSettingsSection(
+            onDeleteToday = onDeleteTodayJourney,
+            onDeleteAll = onDeleteAllJourney,
+        )
         BackupSettingsSection(onDataImported = onDataImported)
     }
 }
@@ -1702,23 +1963,33 @@ private fun AlwaysStretchColumn(
 private fun TracksPage(
     rows: List<TrackPoint>,
     focusTrackId: Long? = null,
+    segments: List<JourneySegment>,
+    stayEdits: Map<String, StayUserEdit>,
+    settings: LifeTrackingSettings,
     topContentPadding: Dp,
+    onEnablePassive: () -> Unit,
+    onDismissSuggestion: () -> Unit,
+    editStay: (String) -> Unit,
+    correctMovement: (JourneySegment, MotionType) -> Unit,
     edit: (TrackPoint) -> Unit,
     favorite: (TrackPoint, Int) -> Boolean,
+    preparedTimeline: List<LifeTimelineDay>,
 ) {
-    val dayFormat = remember { SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()) }
     val dayLabelFormat = remember { SimpleDateFormat("M月d日 EEEE", Locale.CHINA) }
     val timeFormat = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
-    val groups = remember(rows) { rows.groupBy { dayFormat.format(Date(it.time)) } }
+    val timeline = preparedTimeline
     val listState = rememberLazyListState()
     var focusedTrackCueId by remember { mutableStateOf<Long?>(null) }
-    val focusedItemIndex = remember(groups, focusTrackId) {
-        var index = 0
+    var editingMovement by remember { mutableStateOf<JourneySegment?>(null) }
+    var pendingMovementConflict by remember { mutableStateOf<Pair<JourneySegment, MotionType>?>(null) }
+    val leadingItems = (!settings.onboardingSeen).compareTo(false)
+    val focusedItemIndex = remember(timeline, focusTrackId, leadingItems) {
+        var index = leadingItems
         var result: Int? = null
-        groups.values.forEach { dayRows ->
-            index += 1 // Date header.
-            dayRows.forEach { row ->
-                if (row.id == focusTrackId) result = index
+        timeline.forEach { day ->
+            index++
+            day.entries.forEach { entry ->
+                if ((entry as? LifeTimelineEntry.CheckIn)?.track?.id == focusTrackId) result = index
                 index += 1
             }
         }
@@ -1733,7 +2004,7 @@ private fun TracksPage(
             focusedTrackCueId = null
         }
     }
-    if (rows.isEmpty()) {
+    if (timeline.isEmpty() && settings.onboardingSeen) {
             AlwaysStretchColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(top = topContentPadding),
@@ -1752,7 +2023,7 @@ private fun TracksPage(
                     ) {
                         Icon(Icons.Default.Route, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                         Text("还没有轨迹记录", style = MaterialTheme.typography.titleMedium)
-                        Text("完成一次打卡后，这里会按日期整理你的到访地点。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("通过 AI Passport、手动添加，或切换到生活轨迹模式后，这里会按日期整理记录。", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
@@ -1764,74 +2035,134 @@ private fun TracksPage(
                     bottom = TrackHomeActionTokens.safeBottomReserve,
                 ),
             ) {
-            groups.forEach { (_, dayRows) ->
-                item(key = "day-${dayRows.first().time}") {
+            if (!settings.onboardingSeen) item(key = "life-tracking-suggestion") {
+                LifeTrackingSuggestionCard(
+                    backgroundReady = hasBackgroundLocation(LocalContext.current),
+                    onEnable = onEnablePassive,
+                    onLater = onDismissSuggestion,
+                )
+            }
+            timeline.forEach { day ->
+                item(key = "day-${day.date}") {
                     Text(
-                        dayLabelFormat.format(Date(dayRows.first().time)),
+                        dayLabelFormat.format(Date.from(day.date.atStartOfDay(ZoneId.systemDefault()).toInstant())),
                         style = MaterialTheme.typography.titleMedium,
                         modifier = Modifier.padding(top = PassportSpacing.sm, bottom = PassportSpacing.xs),
                     )
                 }
-                itemsIndexed(dayRows, key = { _, row -> row.id }) { index, row ->
-                    Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
-                        Box(Modifier.width(36.dp).fillMaxHeight()) {
-                            if (index > 0) {
-                                Box(
-                                    Modifier.align(Alignment.TopCenter)
-                                        .width(2.dp)
-                                        .fillMaxHeight(0.5f)
-                                        .background(MaterialTheme.colorScheme.outlineVariant),
-                                )
+                itemsIndexed(day.entries, key = { _, entry -> entry.stableKey }) { index, entry ->
+                    Column(Modifier.fillMaxWidth()) {
+                        Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+                            val isMovement = entry is LifeTimelineEntry.Segment && entry.segment.kind == SegmentKind.MOVEMENT
+                            Box(Modifier.width(36.dp).fillMaxHeight()) {
+                                if (isMovement) {
+                                    Box(
+                                        Modifier.align(Alignment.Center)
+                                            .width(2.dp)
+                                            .fillMaxHeight()
+                                            .background(MaterialTheme.colorScheme.outlineVariant),
+                                    )
+                                } else {
+                                    if (index > 0) Box(
+                                        Modifier.align(Alignment.TopCenter)
+                                            .width(2.dp).fillMaxHeight(0.5f)
+                                            .background(MaterialTheme.colorScheme.outlineVariant),
+                                    )
+                                    if (index < day.entries.lastIndex) Box(
+                                        Modifier.align(Alignment.BottomCenter)
+                                            .width(2.dp).fillMaxHeight(0.5f)
+                                            .background(MaterialTheme.colorScheme.outlineVariant),
+                                    )
+                                    Surface(
+                                        modifier = Modifier.align(Alignment.Center).size(12.dp),
+                                        shape = PassportTokens.shapes.full,
+                                        color = MaterialTheme.colorScheme.tertiary,
+                                    ) {}
+                                }
                             }
-                            if (index < dayRows.lastIndex) {
-                                Box(
-                                    Modifier.align(Alignment.BottomCenter)
-                                        .width(2.dp)
-                                        .fillMaxHeight(0.5f)
-                                        .background(MaterialTheme.colorScheme.outlineVariant),
-                                )
+                            when (entry) {
+                                is LifeTimelineEntry.Segment -> if (entry.segment.kind == SegmentKind.STAY) {
+                                    Card(
+                                        shape = PassportTokens.shapes.cardShape,
+                                        colors = CardDefaults.cardColors(containerColor = primaryPageCardColor()),
+                                        onClick = { editStay(entry.segment.id) },
+                                        modifier = Modifier.weight(1f).padding(vertical = PassportSpacing.xxs),
+                                    ) { LifeSegmentContent(entry.segment, entry.stayEdit, entry.display) }
+                                } else {
+                                    Column(Modifier.weight(1f).padding(vertical = PassportSpacing.xxs)) {
+                                        JourneyMovementContent(
+                                            display = entry.display ?: JourneyDisplayEvent(listOf(entry.segment)),
+                                            onSourceClick = { editingMovement = it },
+                                        )
+                                    }
+                                }
+                                is LifeTimelineEntry.CheckIn -> {
+                                val row = entry.track
+                                FavoriteTrackCard(
+                                    track = row,
+                                    focusHighlighted = row.id == focusedTrackCueId,
+                                    onClick = { edit(row) },
+                                    onFavorite = { tier -> favorite(row, tier) },
+                                    modifier = Modifier.weight(1f).padding(vertical = PassportSpacing.xxs),
+                                ) { contentColor, _ ->
+                                    Column(
+                                        Modifier.fillMaxWidth().padding(
+                                            horizontal = PassportTokens.content.cardHorizontalPadding,
+                                            vertical = PassportTokens.content.compactCardVerticalPadding,
+                                        ),
+                                        verticalArrangement = Arrangement.spacedBy(PassportSpacing.xxs),
+                                    ) {
+                                        Text(row.name, style = MaterialTheme.typography.titleMedium, color = contentColor,
+                                            modifier = Modifier.fillMaxWidth(), maxLines = TrackHomeActionTokens.cardTitleMaxLines,
+                                            overflow = TextOverflow.Ellipsis)
+                                        Text(
+                                            buildList {
+                                                add(timeFormat.format(Date(row.time)))
+                                                row.stayDurationSeconds?.let { add(formatStayDurationSeconds(it)) }
+                                            }.joinToString(" · "),
+                                            style = MaterialTheme.typography.bodySmall, color = contentColor.copy(alpha = 0.78f),
+                                            modifier = Modifier.padding(end = 56.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
                             }
-                            Surface(
-                                modifier = Modifier.align(Alignment.Center).size(12.dp),
-                                shape = PassportTokens.shapes.full,
-                                color = MaterialTheme.colorScheme.tertiary,
-                            ) {}
                         }
-                        FavoriteTrackCard(
-                            track = row,
-                            focusHighlighted = row.id == focusedTrackCueId,
-                            onClick = { edit(row) },
-                            onFavorite = { tier -> favorite(row, tier) },
-                            modifier = Modifier.weight(1f).padding(vertical = PassportSpacing.xxs),
-                        ) { contentColor, _ ->
-                            Column(
-                                Modifier.fillMaxWidth().padding(
-                                    horizontal = PassportTokens.content.cardHorizontalPadding,
-                                    vertical = PassportTokens.content.compactCardVerticalPadding,
-                                ),
-                                verticalArrangement = Arrangement.spacedBy(PassportSpacing.xxs),
-                            ) {
-                                Text(
-                                    row.name,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = contentColor,
-                                    modifier = Modifier.fillMaxWidth(),
-                                    maxLines = TrackHomeActionTokens.cardTitleMaxLines,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    "${timeFormat.format(Date(row.time))} · ${trackAccuracyLabel(row)}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = contentColor.copy(alpha = 0.78f),
-                                    modifier = Modifier.padding(end = 56.dp),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
                         }
                     }
                 }
             }
+    }
+    editingMovement?.let { segment ->
+        MovementModeEditorSheet(
+            segment = segment,
+            onDismiss = { editingMovement = null },
+            onSelected = { selected ->
+                editingMovement = null
+                if (selected != segment.motionType && segment.confidence >= 60 &&
+                    segment.inferenceSource == SegmentInferenceSource.ALGORITHM
+                ) {
+                    pendingMovementConflict = segment to selected
+                } else {
+                    correctMovement(segment, selected)
+                }
+            },
+        )
+    }
+    pendingMovementConflict?.let { (segment, selected) ->
+        AlertDialog(
+            onDismissRequest = { pendingMovementConflict = null },
+            title = { Text("确认修改出行方式？") },
+            text = { Text("系统根据活动与位移推断为${movementModeLabel(segment.motionType)}。仍要改为${movementModeLabel(selected)}吗？") },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingMovementConflict = null
+                    correctMovement(segment, selected)
+                }) { Text("仍要修改") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingMovementConflict = null }) { Text("取消") }
+            },
+            shape = PassportTokens.shapes.cardShape,
+        )
     }
 }
 
@@ -2846,6 +3177,9 @@ private fun TrackEditorPage(
     onBack: () -> Unit,
     onSave: (() -> Unit)?,
     onDelete: (() -> Unit)?,
+    deleteDialogTitle: String = "删除这条轨迹？",
+    deleteDialogDescription: String = "删除后，这条轨迹的名称、时间和位置记录都会从手机中移除，且无法恢复。",
+    deleteContentDescription: String = "删除这条轨迹",
     favoriteTier: Int = 0,
     onFavorite: ((Int) -> Unit)? = null,
     editingEnabled: Boolean = true,
@@ -2893,7 +3227,7 @@ private fun TrackEditorPage(
         bottomEnd = onDelete?.let { {
             PassportCornerAction(
                 onClick = { confirmDelete = true },
-                contentDescription = "删除这条轨迹",
+                contentDescription = deleteContentDescription,
                 contentColor = MaterialTheme.colorScheme.error,
             ) { Icon(Icons.Default.Delete, null) }
         } },
@@ -2948,8 +3282,8 @@ private fun TrackEditorPage(
         }
     }
     if (confirmDelete && onDelete != null) ConfirmDeleteDialog(
-        title = "删除这条轨迹？",
-        description = "删除后，这条轨迹的名称、时间和位置记录都会从手机中移除，且无法恢复。",
+        title = deleteDialogTitle,
+        description = deleteDialogDescription,
         onConfirm = onDelete,
         onDismiss = { confirmDelete = false },
     )
@@ -3015,11 +3349,15 @@ private fun ManualTrackEditorScreen(
     onDelete: (() -> Unit)? = null,
     onFavorite: ((Int) -> Unit)? = null,
     favoriteOnly: Boolean = false,
+    deleteDialogTitle: String = "删除这条轨迹？",
+    deleteDialogDescription: String = "删除后，这条轨迹的名称、时间和位置记录都会从手机中移除，且无法恢复。",
+    deleteContentDescription: String = "删除这条轨迹",
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var name by rememberSaveable(track?.id) { mutableStateOf(track?.name.orEmpty()) }
     var timestamp by rememberSaveable(track?.id) { mutableStateOf(track?.time ?: System.currentTimeMillis()) }
+    var stayDurationSeconds by rememberSaveable(track?.id) { mutableStateOf(track?.stayDurationSeconds) }
     var latitude by rememberSaveable(track?.id) { mutableStateOf(track?.lat?.let(::formatCoordinate).orEmpty()) }
     var longitude by rememberSaveable(track?.id) { mutableStateOf(track?.lon?.let(::formatCoordinate).orEmpty()) }
     var accuracy by rememberSaveable(track?.id) { mutableStateOf(track?.accuracy ?: 0f) }
@@ -3034,6 +3372,7 @@ private fun ManualTrackEditorScreen(
     var initialLocationRequested by rememberSaveable(track?.id) { mutableStateOf(track != null) }
     var showDatePicker by remember { mutableStateOf(false) }
     var showTimePicker by remember { mutableStateOf(false) }
+    var showDurationPicker by remember { mutableStateOf(false) }
     var locating by remember { mutableStateOf(false) }
     var locateRequest by remember { mutableIntStateOf(0) }
     var locationMessage by rememberSaveable(track?.id) { mutableStateOf("") }
@@ -3178,6 +3517,7 @@ private fun ManualTrackEditorScreen(
                 originalUrl = originalUrl,
                 canonicalUrl = canonicalUrl,
                 resolutionState = resolutionState,
+                stayDurationSeconds = stayDurationSeconds,
             ).also(ManualTrackDraft::requireValid)
         }.getOrElse {
             message = it.message ?: "请检查地点名称、时间和坐标"
@@ -3203,6 +3543,9 @@ private fun ManualTrackEditorScreen(
         onBack = onBack,
         onSave = if (favoriteOnly) null else ::save,
         onDelete = onDelete.takeIf { capabilities.canDelete && !favoriteOnly },
+        deleteDialogTitle = deleteDialogTitle,
+        deleteDialogDescription = deleteDialogDescription,
+        deleteContentDescription = deleteContentDescription,
         favoriteTier = track?.favoriteTier ?: 0,
         onFavorite = onFavorite.takeIf { track != null },
         editingEnabled = !favoriteOnly,
@@ -3218,6 +3561,18 @@ private fun ManualTrackEditorScreen(
                     if (favoriteOnly) ReadOnlyTrackField("时间", timeFormat.format(Date(timestamp)), modifier)
                     else PickerField("时间", timeFormat.format(Date(timestamp)), { showTimePicker = true }, modifier)
                 },
+            )
+            if (favoriteOnly) {
+                if (stayDurationSeconds != null) ReadOnlyTrackField(
+                    "停留时间",
+                    formatStayDurationInput(stayDurationSeconds),
+                    Modifier.fillMaxWidth(),
+                )
+            } else PickerField(
+                "停留时间",
+                formatStayDurationInput(stayDurationSeconds).ifBlank { "未填写" },
+                { showDurationPicker = true },
+                Modifier.fillMaxWidth(),
             )
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text("坐标", style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
@@ -3322,6 +3677,17 @@ private fun ManualTrackEditorScreen(
             onConfirm = { hour, minute, second ->
                 timestamp = applyPickerTime(timestamp, hour, minute, second)
                 showTimePicker = false
+            },
+        )
+    }
+    if (showDurationPicker && !favoriteOnly) {
+        DurationWheelPickerDialog(
+            durationSeconds = stayDurationSeconds,
+            onDismiss = { showDurationPicker = false },
+            onClear = { stayDurationSeconds = null; showDurationPicker = false },
+            onConfirm = { hours, minutes, seconds ->
+                stayDurationSeconds = hours * 3600L + minutes * 60L + seconds
+                showDurationPicker = false
             },
         )
     }
@@ -3453,6 +3819,47 @@ private fun TimeWheelPickerDialog(
         },
         dismissButton = {
             TextButton(onClick = onDismiss, shape = PassportTokens.shapes.buttonShape) { Text("取消") }
+        },
+    )
+}
+
+@Composable
+private fun DurationWheelPickerDialog(
+    durationSeconds: Long?,
+    onDismiss: () -> Unit,
+    onClear: () -> Unit,
+    onConfirm: (hours: Long, minutes: Long, seconds: Long) -> Unit,
+) {
+    val initial = durationSeconds?.coerceAtLeast(0L) ?: 0L
+    var hour by remember(durationSeconds) { mutableIntStateOf((initial / 3600L).coerceAtMost(999L).toInt()) }
+    var minute by remember(durationSeconds) { mutableIntStateOf(((initial % 3600L) / 60L).toInt()) }
+    var second by remember(durationSeconds) { mutableIntStateOf((initial % 60L).toInt()) }
+    val hours = remember { (0..999).toList() }
+    val minuteOrSecond = remember { (0..59).toList() }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("选择停留时间") },
+        text = {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(PassportSpacing.xxs),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                WheelPicker(hours, hour, "小时", { "%02d时".format(Locale.getDefault(), it) }, { hour = it }, Modifier.weight(1f))
+                WheelPicker(minuteOrSecond, minute, "分钟", { "%02d分".format(Locale.getDefault(), it) }, { minute = it }, Modifier.weight(1f))
+                WheelPicker(minuteOrSecond, second, "秒", { "%02d秒".format(Locale.getDefault(), it) }, { second = it }, Modifier.weight(1f))
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(hour.toLong(), minute.toLong(), second.toLong()) }, shape = PassportTokens.shapes.buttonShape) {
+                Text("确定")
+            }
+        },
+        dismissButton = {
+            Row {
+                TextButton(onClick = onClear, shape = PassportTokens.shapes.buttonShape) { Text("清空") }
+                TextButton(onClick = onDismiss, shape = PassportTokens.shapes.buttonShape) { Text("取消") }
+            }
         },
     )
 }

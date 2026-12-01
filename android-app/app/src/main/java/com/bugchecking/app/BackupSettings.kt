@@ -98,7 +98,7 @@ fun BackupSettingsSection(onDataImported: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(PassportSpacing.md),
         ) {
             Text(
-                "备份包含资料、设备设置、清单、二维码、地点库及全部轨迹。备份含精确轨迹与二维码，请妥善保管。",
+                "全局备份包含资料、设备设置、清单、二维码、地点库、手动轨迹、生活轨迹原始观测与修正，以及已缓存的健康关联。备份含精确位置与二维码，请妥善保管。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -133,7 +133,7 @@ fun BackupSettingsSection(onDataImported: () -> Unit) {
                 Column(Modifier.weight(1f)) {
                     Text("自动保护数据", style = MaterialTheme.typography.titleSmall)
                     Text(
-                        "数据变化后轮换最新与上一份快照；每日另存一份，导入恢复前自动保留关键节点",
+                        "数据变化后只轮换最新与上一份快照；只有手动备份会另存带时间的文件",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

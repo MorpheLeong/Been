@@ -310,22 +310,25 @@ class PrimaryPagesTest {
         assertEquals(true, isBackupOverdue(now - BACKUP_INTERVAL_MILLIS, now))
     }
 
-    @Test fun automaticBackupChoosesDailyBeforePendingChange() {
+    @Test fun automaticBackupOnlyWritesLatestWhenDataChanged() {
         val now = 10L * BACKUP_INTERVAL_MILLIS
-        assertEquals(
-            BackupKind.DAILY,
-            automaticBackupKind(8, 7, now - BACKUP_INTERVAL_MILLIS, now),
-        )
+        assertEquals(BackupKind.LATEST, automaticBackupKind(8, 7, now - BACKUP_INTERVAL_MILLIS, now))
         assertEquals(BackupKind.LATEST, automaticBackupKind(8, 7, now, now))
+        assertNull(automaticBackupKind(8, 8, 0L, now))
         assertNull(automaticBackupKind(8, 8, now, now))
         assertEquals(BackupReason.DATA_CHANGE, defaultBackupReason(BackupKind.LATEST))
-        assertEquals(BackupReason.DAILY_SCHEDULE, defaultBackupReason(BackupKind.DAILY))
     }
 
     @Test fun backupTrackingCoversEveryMutableDataTable() {
         val statements = backupTrackingTriggerStatements()
-        assertEquals(18, statements.size)
-        listOf("tracks", "places", "destinations", "qrs", "profile", "device_settings").forEach { table ->
+        val tables = listOf(
+            "tracks", "places", "destinations", "qrs", "profile", "device_settings",
+            "life_tracking_settings", "tracking_session", "location_sample", "activity_observation",
+            "journey_segment", "segment_location", "stay_region", "checkin_segment_link",
+            "journey_correction", "stay_user_edit", "daily_journey_summary", "health_overlay",
+        )
+        assertEquals(tables.size * 3, statements.size)
+        tables.forEach { table ->
             listOf("INSERT", "UPDATE", "DELETE").forEach { action ->
                 assertEquals(1, statements.count { "AFTER $action ON $table" in it })
             }

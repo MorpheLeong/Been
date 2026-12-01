@@ -92,7 +92,7 @@ class PassportBleService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        db = PassportDb(this)
+        db = PassportDb.shared(this)
         createNotificationChannel()
         ContextCompat.registerReceiver(
             this,

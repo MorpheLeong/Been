@@ -64,7 +64,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -208,29 +207,47 @@ internal fun uniformScreenCornerRadiusPx(
     return if (available.isEmpty()) 0 else available.min()
 }
 
+/** Freeze a window/configuration's fallback when Insets are absent at first pre-draw. */
+internal class FirstDrawCornerGate(initialPx: Int) {
+    var appliedPx: Int = initialPx
+    var targetPx: Int = initialPx
+    private var resolved = false
+    fun resolve(measurement: Int?): Int {
+        if (!resolved) { targetPx = measurement?.takeIf { it > 0 } ?: targetPx; resolved = true }
+        return targetPx
+    }
+    fun canDraw(): Boolean = appliedPx == targetPx
+}
+
+private fun measuredScreenCornerRadiusPx(view: android.view.View): Int? {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return null
+    val insets = view.rootWindowInsets ?: return null
+    return uniformScreenCornerRadiusPx(Build.VERSION.SDK_INT, listOf(
+        insets.getRoundedCorner(RoundedCorner.POSITION_TOP_LEFT)?.radius,
+        insets.getRoundedCorner(RoundedCorner.POSITION_TOP_RIGHT)?.radius,
+        insets.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_RIGHT)?.radius,
+        insets.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_LEFT)?.radius), 0).takeIf { it > 0 }
+}
+
 @Composable
-private fun rememberScreenCornerRadius(): Dp {
+internal fun rememberScreenCornerRadius(measure: (android.view.View) -> Int? = ::measuredScreenCornerRadiusPx): Dp {
     val view = LocalView.current
     val density = LocalDensity.current
-    val fallbackPx = with(density) { 16.dp.roundToPx() }
-    var radiusPx by remember(view) { mutableIntStateOf(fallbackPx) }
-    LaunchedEffect(view, density) {
-        withFrameNanos { }
-        val insets = view.rootWindowInsets
-        radiusPx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && insets != null) {
-            uniformScreenCornerRadiusPx(
-                apiLevel = Build.VERSION.SDK_INT,
-                cornerRadiiPx = listOf(
-                    insets.getRoundedCorner(RoundedCorner.POSITION_TOP_LEFT)?.radius,
-                    insets.getRoundedCorner(RoundedCorner.POSITION_TOP_RIGHT)?.radius,
-                    insets.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_RIGHT)?.radius,
-                    insets.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_LEFT)?.radius,
-                ),
-                fallbackPx = fallbackPx,
-            )
-        } else {
-            uniformScreenCornerRadiusPx(Build.VERSION.SDK_INT, emptyList(), fallbackPx)
+    val configuration = androidx.compose.ui.platform.LocalConfiguration.current
+    val source = androidx.compose.runtime.rememberUpdatedState(measure)
+    val gate = remember(view, density, configuration) { FirstDrawCornerGate(measure(view) ?: with(density) { 16.dp.roundToPx() }) }
+    var radiusPx by remember(gate) { mutableIntStateOf(gate.targetPx) }
+    androidx.compose.runtime.SideEffect { gate.appliedPx = radiusPx }
+    androidx.compose.runtime.DisposableEffect(view, gate) {
+        val listener = android.view.ViewTreeObserver.OnPreDrawListener {
+            val target = gate.resolve(source.value(view))
+            if (radiusPx != target) radiusPx = target
+            val ready = gate.canDraw()
+            if (!ready) view.postInvalidateOnAnimation()
+            ready
         }
+        view.viewTreeObserver.addOnPreDrawListener(listener)
+        onDispose { if (view.viewTreeObserver.isAlive) view.viewTreeObserver.removeOnPreDrawListener(listener) }
     }
     return with(density) { radiusPx.toDp() }
 }

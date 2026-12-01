@@ -46,6 +46,7 @@ data class ManualTrackDraft(
     val originalUrl: String? = null,
     val canonicalUrl: String? = null,
     val resolutionState: PlaceResolutionState = PlaceResolutionState.MANUAL_CONFIRMATION,
+    val stayDurationSeconds: Long? = null,
 )
 
 internal fun ManualTrackDraft.requireValid() {
@@ -53,6 +54,7 @@ internal fun ManualTrackDraft.requireValid() {
     require(latitude.isFinite() && latitude in -90.0..90.0) { "纬度需在 -90 到 90 之间" }
     require(longitude.isFinite() && longitude in -180.0..180.0) { "经度需在 -180 到 180 之间" }
     require(time > 0L) { "请选择有效时间" }
+    require(stayDurationSeconds == null || stayDurationSeconds >= 0L) { "停留时间不能为负数" }
 }
 
 internal fun trackPrecisionLabel(accuracy: Float): String? =

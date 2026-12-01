@@ -73,6 +73,7 @@ import org.maplibre.android.style.layers.PropertyFactory.iconIgnorePlacement
 import org.maplibre.android.style.layers.PropertyFactory.iconImage
 import org.maplibre.android.style.layers.PropertyFactory.lineCap
 import org.maplibre.android.style.layers.PropertyFactory.lineColor
+import org.maplibre.android.style.layers.PropertyFactory.lineDasharray
 import org.maplibre.android.style.layers.PropertyFactory.lineJoin
 import org.maplibre.android.style.layers.PropertyFactory.lineWidth
 import org.maplibre.android.style.sources.GeoJsonSource
@@ -89,8 +90,10 @@ import java.time.ZoneId
 private const val OPENFREEMAP_LIGHT_STYLE = "https://tiles.openfreemap.org/styles/liberty"
 private const val OPENFREEMAP_DARK_STYLE = "https://tiles.openfreemap.org/styles/dark"
 private const val TRACK_ROUTE_SOURCE_ID = "bugchecking-track-routes"
+private const val TRACK_INFERRED_ROUTE_SOURCE_ID = "bugchecking-track-inferred-routes"
 private const val TRACK_POINT_SOURCE_ID = "bugchecking-track-points"
 private const val TRACK_ROUTE_LAYER_ID = "bugchecking-track-route-line"
+private const val TRACK_INFERRED_ROUTE_LAYER_ID = "bugchecking-track-inferred-route-line"
 private const val TRACK_ID_PROPERTY = "trackId"
 private const val FAVORITE_TIER_PROPERTY = "favoriteTier"
 private const val TRACK_ROUTE_WIDTH = 4f
@@ -127,20 +130,53 @@ internal fun trackPointFeatureCollection(rows: List<TrackPoint>): FeatureCollect
 internal fun trackRouteFeatureCollection(
     rows: List<TrackPoint>,
     zoneId: ZoneId = ZoneId.systemDefault(),
-): FeatureCollection = FeatureCollection.fromFeatures(
-    dailyTrackSegments(rows, zoneId)
-        .filter { it.tracks.size > 1 }
+    segments: List<JourneySegment> = emptyList(),
+): FeatureCollection {
+    val sampledRoutes = segments.filter {
+        it.kind == SegmentKind.MOVEMENT && it.simplifiedRoute.size > 1
+    }
+    val sampledDates = sampledRoutes.mapTo(mutableSetOf()) {
+        Instant.ofEpochMilli(it.startUtcMillis).atZone(zoneId).toLocalDate()
+    }
+    val sampledFeatures = sampledRoutes.map { segment ->
+        Feature.fromGeometry(
+            LineString.fromLngLats(segment.simplifiedRoute.map { Point.fromLngLat(it.longitude, it.latitude) }),
+        ).apply {
+            addStringProperty("date", Instant.ofEpochMilli(segment.startUtcMillis).atZone(zoneId).toLocalDate().toString())
+            addStringProperty("segment_id", segment.id)
+        }
+    }
+    val checkInFeatures = dailyTrackSegments(rows, zoneId)
+        .filter { it.date !in sampledDates && it.tracks.size > 1 }
         .map { day ->
             Feature.fromGeometry(
                 LineString.fromLngLats(day.tracks.map { Point.fromLngLat(it.lon, it.lat) }),
             ).apply { addStringProperty("date", day.date.toString()) }
-        },
-)
+        }
+    return FeatureCollection.fromFeatures(sampledFeatures + checkInFeatures)
+}
+
+internal fun inferredTrackRouteFeatureCollection(segments: List<JourneySegment>): FeatureCollection =
+    FeatureCollection.fromFeatures(
+        segments.asSequence()
+            .filter { it.kind == SegmentKind.MOVEMENT }
+            .flatMap(JourneySegment::coverageSpans)
+            .filter { it.type == MovementCoverageType.ENDPOINT_INFERRED && it.geometry.size > 1 }
+            .map { span ->
+                Feature.fromGeometry(
+                    LineString.fromLngLats(span.geometry.map { Point.fromLngLat(it.longitude, it.latitude) }),
+                ).apply {
+                    addStringProperty("segment_id", span.segmentId)
+                    addStringProperty("coverage", span.type.name)
+                }
+            }.toList(),
+    )
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun TrackMapScreen(
     rows: List<TrackPoint>,
+    segments: List<JourneySegment> = emptyList(),
     onBack: () -> Unit,
     onLocateInTracks: (TrackPoint) -> Unit,
 ) {
@@ -178,6 +214,7 @@ internal fun TrackMapScreen(
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
     val latestRows = rememberUpdatedState(rows)
+    val latestSegments = rememberUpdatedState(segments)
 
     fun fitMap(current: MapLibreMap) {
         if (rows.isEmpty()) return
@@ -222,6 +259,7 @@ internal fun TrackMapScreen(
                 installTrackGeometryLayers(
                     style = it,
                     rows = latestRows.value,
+                    segments = latestSegments.value,
                     routeColor = routeColor,
                     markerOutlineColor = markerOutlineColor,
                     favoriteMarkerImages = favoriteMarkerImages,
@@ -234,11 +272,11 @@ internal fun TrackMapScreen(
         if (loading) error = "底图加载失败或网络不可用"
     }
 
-    LaunchedEffect(map, rows) {
+    LaunchedEffect(map, rows, segments) {
         val current = map ?: return@LaunchedEffect
         if (loading) return@LaunchedEffect
         current.style?.let { style ->
-            updateTrackGeometrySources(style, rows)
+            updateTrackGeometrySources(style, rows, segments)
         }
     }
 
@@ -380,11 +418,13 @@ private fun formatTrackTime(track: TrackPoint): String = DateFormat.getDateTimeI
 private fun installTrackGeometryLayers(
     style: Style,
     rows: List<TrackPoint>,
+    segments: List<JourneySegment>,
     routeColor: Int,
     markerOutlineColor: Int,
     favoriteMarkerImages: List<Bitmap>,
 ) {
-    style.addSource(GeoJsonSource(TRACK_ROUTE_SOURCE_ID, trackRouteFeatureCollection(rows)))
+    style.addSource(GeoJsonSource(TRACK_ROUTE_SOURCE_ID, trackRouteFeatureCollection(rows, segments = segments)))
+    style.addSource(GeoJsonSource(TRACK_INFERRED_ROUTE_SOURCE_ID, inferredTrackRouteFeatureCollection(segments)))
     style.addSource(GeoJsonSource(TRACK_POINT_SOURCE_ID, trackPointFeatureCollection(rows)))
     trackFavoriteImageIds.zip(favoriteMarkerImages).forEach { (imageId, bitmap) ->
         style.addImage(imageId, bitmap)
@@ -393,6 +433,15 @@ private fun installTrackGeometryLayers(
         LineLayer(TRACK_ROUTE_LAYER_ID, TRACK_ROUTE_SOURCE_ID).withProperties(
             lineColor(routeColor),
             lineWidth(TRACK_ROUTE_WIDTH),
+            lineCap(Property.LINE_CAP_ROUND),
+            lineJoin(Property.LINE_JOIN_ROUND),
+        ),
+    )
+    style.addLayer(
+        LineLayer(TRACK_INFERRED_ROUTE_LAYER_ID, TRACK_INFERRED_ROUTE_SOURCE_ID).withProperties(
+            lineColor(routeColor),
+            lineWidth(TRACK_ROUTE_WIDTH),
+            lineDasharray(arrayOf(1.25f, 1.75f)),
             lineCap(Property.LINE_CAP_ROUND),
             lineJoin(Property.LINE_JOIN_ROUND),
         ),
@@ -425,8 +474,9 @@ private fun trackTierFilter(tier: Int): Expression = Expression.eq(
     tier,
 )
 
-private fun updateTrackGeometrySources(style: Style, rows: List<TrackPoint>) {
-    style.getSourceAs<GeoJsonSource>(TRACK_ROUTE_SOURCE_ID)?.setGeoJson(trackRouteFeatureCollection(rows))
+private fun updateTrackGeometrySources(style: Style, rows: List<TrackPoint>, segments: List<JourneySegment>) {
+    style.getSourceAs<GeoJsonSource>(TRACK_ROUTE_SOURCE_ID)?.setGeoJson(trackRouteFeatureCollection(rows, segments = segments))
+    style.getSourceAs<GeoJsonSource>(TRACK_INFERRED_ROUTE_SOURCE_ID)?.setGeoJson(inferredTrackRouteFeatureCollection(segments))
     style.getSourceAs<GeoJsonSource>(TRACK_POINT_SOURCE_ID)?.setGeoJson(trackPointFeatureCollection(rows))
 }
 
@@ -437,6 +487,7 @@ private fun updateTrackGeometryStyle(
     favoriteMarkerImages: List<Bitmap>,
 ) {
     style.getLayerAs<LineLayer>(TRACK_ROUTE_LAYER_ID)?.setProperties(lineColor(routeColor))
+    style.getLayerAs<LineLayer>(TRACK_INFERRED_ROUTE_LAYER_ID)?.setProperties(lineColor(routeColor))
     style.getLayerAs<CircleLayer>(TRACK_ORDINARY_POINT_LAYER_ID)?.setProperties(
         circleColor(routeColor),
         circleStrokeColor(markerOutlineColor),

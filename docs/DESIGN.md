@@ -351,3 +351,16 @@ A UI change is not complete until the relevant gates pass:
 6. **Android validation:** `testDebugUnitTest`, `lintDebug` with zero errors, and `assembleDebug`.
 7. **Device:** physical-device review on the target phone for any visual, gesture, inset, dynamic-colour, BLE-status, or keyboard change.
 8. **Map geometry:** at minimum, middle, and maximum zoom—and after continuous zoom, pan, and rotation—every point and route line remains anchored to its geographic coordinate.
+
+## Proposed: Life Journey UI contract
+
+Status: `proposed`; this section does not change any accepted UI-U0–UI-U4 token state.
+
+- Add remains the sole FAB. On Tracks it opens manual track creation directly; recording mode belongs to onboarding and Device & Me settings.
+- Life Journey capture has no home-screen progress capsule and no notification start/pause/stop controls.
+- Formal stays and existing check-ins retain the accepted card rhythm. Movement is not a card and has no independent journey node: one or more tappable text rows sit on the connector between stays and show mode, duration, and evidence-backed distance. Unknown evidence is labelled `Mode to confirm`; gaps and short-stay candidates remain hidden and `proposed`.
+- Tapping a movement row opens a Material 3 bottom sheet. A correction that conflicts with a confident inference requires explicit confirmation, then remains authoritative across offline recomputation.
+- A stay card contains only its name, arrival time, and ongoing/duration value. Location accuracy and inference confidence are a non-interactive developer annotation below the card whose code can be hidden or removed as one unit.
+- Cleanup actions remain on the same settings page in a separate Developer Features section; they do not enter product settings and never substitute for fixing known defects.
+- Sampled movement uses the accepted semantic route color. Each movement segment is a separate GeoJSON line; gaps are never bridged.
+- No raw colors, local corner radii, bare border widths, gradients, or replacement `MaterialTheme.shapes` are introduced.

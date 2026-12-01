@@ -8,8 +8,13 @@ import androidx.core.database.sqlite.transaction
 import java.util.UUID
 
 private const val TRACK_COLUMNS =
-    "id,request_id,destination_id,name,lat,lon,time,accuracy,provider,address,place_id,original_url,canonical_url,resolution_state,entry_source,favorite_tier,saved_place_id"
-private val BACKUP_TRACKED_TABLES = listOf("tracks", "places", "destinations", "qrs", "profile", "device_settings")
+    "id,request_id,destination_id,name,lat,lon,time,accuracy,provider,address,place_id,original_url,canonical_url,resolution_state,entry_source,favorite_tier,saved_place_id,stay_duration_seconds"
+private val BACKUP_TRACKED_TABLES = listOf(
+    "tracks", "places", "destinations", "qrs", "profile", "device_settings",
+    "life_tracking_settings", "tracking_session", "location_sample", "activity_observation",
+    "journey_segment", "segment_location", "stay_region", "checkin_segment_link",
+    "journey_correction", "stay_user_edit", "daily_journey_summary", "health_overlay",
+)
 
 internal fun backupTrackingTriggerStatements(): List<String> = BACKUP_TRACKED_TABLES.flatMap { table ->
     listOf("insert", "update", "delete").map { action ->
@@ -42,6 +47,7 @@ data class TrackPoint(
     val entrySource: TrackEntrySource = TrackEntrySource.CHECK_IN,
     val favoriteTier: Int = 0,
     val savedPlaceId: String? = null,
+    val stayDurationSeconds: Long? = null,
 )
 enum class TrackEntrySource { CHECK_IN, MANUAL }
 data class Destination(val id: String, val name: String, val order: Int, val done: Boolean, val qrId: String?)
@@ -73,17 +79,46 @@ data class PassportBackupCapture(
 )
 
 /** Local-only store: QR payloads and precise coordinates are never uploaded to Passport. */
-class PassportDb(context: Context) : SQLiteOpenHelper(context, "passport.db", null, 10) {
+class PassportDb(context: Context, databaseName: String = "passport.db") :
+    SQLiteOpenHelper(context, databaseName, null, 19) {
+    private var processOwned = false
+    @Volatile private var openedReadWriteDatabase: SQLiteDatabase? = null
+    // A snapshot may own a connection while a synchronized writer waits for it. Re-entering
+    // the helper monitor here would invert those locks. Opening and read-only fallback retain
+    // SQLiteOpenHelper's original synchronization; only an already-open read/write handle is reused.
+    override fun getReadableDatabase(): SQLiteDatabase {
+        openedReadWriteDatabase?.takeIf { it.isOpen }?.let { return it }
+        return super.getReadableDatabase().also { if (!it.isReadOnly) openedReadWriteDatabase = it }
+    }
+    override fun getWritableDatabase(): SQLiteDatabase {
+        openedReadWriteDatabase?.takeIf { it.isOpen && !it.isReadOnly }?.let { return it }
+        return super.getWritableDatabase().also { openedReadWriteDatabase = it }
+    }
+    companion object {
+        @Volatile private var processInstance: PassportDb? = null
+        fun shared(context: Context): PassportDb = processInstance ?: synchronized(this) {
+            processInstance ?: PassportDb(context.applicationContext).also {
+                it.processOwned = true
+                processInstance = it
+            }
+        }
+    }
+    // The process owner outlives Activities, Receivers, Workers and backup .use blocks.
+    // Named test databases remain independently owned and closable.
+    override fun close() { if (!processOwned) { super.close(); openedReadWriteDatabase = null } }
     private val appContext = context.applicationContext
 
     override fun onCreate(db: SQLiteDatabase) {
         createPlacesTable(db)
-        db.execSQL("CREATE TABLE tracks(id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT UNIQUE NOT NULL, destination_id TEXT, name TEXT NOT NULL, lat REAL NOT NULL, lon REAL NOT NULL, time INTEGER NOT NULL, accuracy REAL NOT NULL, provider TEXT NOT NULL DEFAULT 'MANUAL', address TEXT, place_id TEXT, original_url TEXT, canonical_url TEXT, resolution_state TEXT NOT NULL DEFAULT 'MANUAL_CONFIRMATION', entry_source TEXT NOT NULL DEFAULT 'CHECK_IN', favorite_tier INTEGER NOT NULL DEFAULT 0, saved_place_id TEXT)")
+        db.execSQL("CREATE TABLE tracks(id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT UNIQUE NOT NULL, destination_id TEXT, name TEXT NOT NULL, lat REAL NOT NULL, lon REAL NOT NULL, time INTEGER NOT NULL, accuracy REAL NOT NULL, provider TEXT NOT NULL DEFAULT 'MANUAL', address TEXT, place_id TEXT, original_url TEXT, canonical_url TEXT, resolution_state TEXT NOT NULL DEFAULT 'MANUAL_CONFIRMATION', entry_source TEXT NOT NULL DEFAULT 'CHECK_IN', favorite_tier INTEGER NOT NULL DEFAULT 0, saved_place_id TEXT, stay_duration_seconds INTEGER)")
         db.execSQL("CREATE INDEX idx_tracks_favorite_time ON tracks(favorite_tier, time DESC)")
         db.execSQL("CREATE INDEX idx_tracks_saved_place_time ON tracks(saved_place_id, time DESC)")
         db.execSQL("CREATE TABLE destinations(id TEXT PRIMARY KEY, name TEXT NOT NULL, sort_order INTEGER NOT NULL, done INTEGER NOT NULL DEFAULT 0, qr_id TEXT)")
         db.execSQL("CREATE TABLE qrs(id TEXT PRIMARY KEY, name TEXT NOT NULL, payload TEXT NOT NULL, starred INTEGER NOT NULL DEFAULT 0, created_order INTEGER NOT NULL DEFAULT 0, starred_order INTEGER)")
         createSettingsTables(db)
+        createLifeJourneyTables(db)
+        createMovementProposalTables(db)
+        createStayProposalTable(db)
         createBackupTracking(db)
     }
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -152,6 +187,23 @@ class PassportDb(context: Context) : SQLiteOpenHelper(context, "passport.db", nu
             buildSet { while (c.moveToNext()) add(c.getString(c.getColumnIndexOrThrow("name"))) }
         }
         if ("avatar_path" !in profileColumns) db.execSQL("ALTER TABLE profile ADD COLUMN avatar_path TEXT")
+        if (oldVersion < 11) createLifeJourneyTables(db)
+        if (oldVersion < 12) {
+            val trackColumns = db.rawQuery("PRAGMA table_info(tracks)", null).use { c ->
+                buildSet { while (c.moveToNext()) add(c.getString(c.getColumnIndexOrThrow("name"))) }
+            }
+            if ("stay_duration_seconds" !in trackColumns) {
+                db.execSQL("ALTER TABLE tracks ADD COLUMN stay_duration_seconds INTEGER")
+            }
+            migrateLifeJourneyV12(db)
+        }
+        if (oldVersion < 13) migrateLifeJourneyV13(db)
+        if (oldVersion < 14) migrateLifeJourneyV14(db)
+        if (oldVersion < 15) migrateLifeJourneyV15(db)
+        if (oldVersion < 16) migrateLifeJourneyV16(db)
+        if (oldVersion < 17) createMovementProposalTables(db)
+        if (oldVersion < 18) createStayProposalTable(db)
+        if (oldVersion == 18) upgradeStayProposalIdentity(db)
         createBackupTracking(db)
     }
 
@@ -223,7 +275,7 @@ class PassportDb(context: Context) : SQLiteOpenHelper(context, "passport.db", nu
         AppDataBackup.enqueueDataChange(appContext)
     }
 
-    @Synchronized fun profile(): PassportProfile = readableDatabase.rawQuery(
+    fun profile(): PassportProfile = readableDatabase.rawQuery(
         "SELECT nickname,bio,social_ids,avatar_path FROM profile WHERE id=1", null
     ).use { c ->
         if (!c.moveToFirst()) PassportProfile() else PassportProfile(
@@ -242,14 +294,14 @@ class PassportDb(context: Context) : SQLiteOpenHelper(context, "passport.db", nu
         prepareBackup()
         writableDatabase.execSQL("UPDATE profile SET avatar_path=? WHERE id=1", arrayOf(path))
     }
-    @Synchronized fun soundVolume(): Int = readableDatabase.rawQuery(
+    fun soundVolume(): Int = readableDatabase.rawQuery(
         "SELECT sound_volume FROM device_settings WHERE id=1", null
     ).use { c -> if (c.moveToFirst()) c.getInt(0).coerceIn(0, 100) else 50 }
     @Synchronized fun setSoundVolume(value: Int) {
         prepareBackup()
         writableDatabase.execSQL("UPDATE device_settings SET sound_volume=? WHERE id=1", arrayOf(value.coerceIn(0, 100)))
     }
-    @Synchronized fun screenTimeoutSeconds(): Int = readableDatabase.rawQuery(
+    fun screenTimeoutSeconds(): Int = readableDatabase.rawQuery(
         "SELECT screen_timeout_seconds FROM device_settings WHERE id=1", null
     ).use { c -> if (c.moveToFirst()) c.getInt(0).coerceIn(15, 600) else 60 }
     @Synchronized fun setScreenTimeoutSeconds(value: Int) {
@@ -258,10 +310,10 @@ class PassportDb(context: Context) : SQLiteOpenHelper(context, "passport.db", nu
         writableDatabase.execSQL("UPDATE device_settings SET screen_timeout_seconds=? WHERE id=1", arrayOf(value))
     }
 
-    @Synchronized fun destinations(): List<Destination> = readableDatabase.rawQuery("SELECT id,name,sort_order,done,qr_id FROM destinations ORDER BY sort_order", null).use { c ->
+    fun destinations(): List<Destination> = readableDatabase.rawQuery("SELECT id,name,sort_order,done,qr_id FROM destinations ORDER BY sort_order", null).use { c ->
         buildList { while (c.moveToNext()) add(Destination(c.getString(0), c.getString(1), c.getInt(2), c.getInt(3) != 0, c.getString(4))) }
     }
-    @Synchronized fun qrs(): List<PassportQr> = readableDatabase.rawQuery(
+    fun qrs(): List<PassportQr> = readableDatabase.rawQuery(
         "SELECT id,name,payload,starred,created_order,starred_order FROM qrs",
         null,
     ).use { c ->
@@ -278,10 +330,10 @@ class PassportDb(context: Context) : SQLiteOpenHelper(context, "passport.db", nu
             )
         })
     }
-    @Synchronized fun tracks(): List<TrackPoint> = queryTracks(
+    fun tracks(): List<TrackPoint> = queryTracks(
         "SELECT $TRACK_COLUMNS FROM tracks ORDER BY time DESC LIMIT 300",
     )
-    @Synchronized fun dataRevision(): Long = readableDatabase.rawQuery(
+    fun dataRevision(): Long = readableDatabase.rawQuery(
         "SELECT revision FROM backup_state WHERE id=1",
         null,
     ).use { cursor -> if (cursor.moveToFirst()) cursor.getLong(0) else 0L }
@@ -296,6 +348,7 @@ class PassportDb(context: Context) : SQLiteOpenHelper(context, "passport.db", nu
                 qrs = qrs(),
                 places = savedPlaces(favoritesOnly = false),
                 tracks = queryTracks("SELECT $TRACK_COLUMNS FROM tracks ORDER BY time DESC"),
+                lifeJourneyJson = exportLifeJourneyBackup(readableDatabase).toString(),
             ),
             revision = dataRevision(),
         )
@@ -354,9 +407,11 @@ class PassportDb(context: Context) : SQLiteOpenHelper(context, "passport.db", nu
                     put("entry_source", track.entrySource.name)
                     put("favorite_tier", track.favoriteTier)
                     if (track.savedPlaceId == null) putNull("saved_place_id") else put("saved_place_id", track.savedPlaceId)
+                    if (track.stayDurationSeconds == null) putNull("stay_duration_seconds") else put("stay_duration_seconds", track.stayDurationSeconds)
                 })
             }
             migrateLegacyFavoriteTracks(db)
+            snapshot.lifeJourneyJson?.let { restoreLifeJourneyBackup(db, org.json.JSONObject(it)) }
             db.execSQL(
                 "UPDATE profile SET nickname=?,bio=?,social_ids=?,avatar_path=? WHERE id=1",
                 arrayOf(
@@ -379,7 +434,7 @@ class PassportDb(context: Context) : SQLiteOpenHelper(context, "passport.db", nu
     @Synchronized fun favoriteTracks(): List<TrackPoint> = queryTracks(
         "SELECT $TRACK_COLUMNS FROM tracks WHERE favorite_tier BETWEEN 1 AND 3 ORDER BY time DESC",
     )
-    @Synchronized fun savedPlaces(favoritesOnly: Boolean = true): List<SavedPlace> = querySavedPlaces(
+    fun savedPlaces(favoritesOnly: Boolean = true): List<SavedPlace> = querySavedPlaces(
         if (favoritesOnly) "WHERE p.favorite_tier BETWEEN 1 AND 3" else "",
     )
     @Synchronized fun savedPlace(id: String): SavedPlace? = querySavedPlaces(
@@ -415,6 +470,7 @@ class PassportDb(context: Context) : SQLiteOpenHelper(context, "passport.db", nu
                 enumOrDefault(c.getString(14), TrackEntrySource.CHECK_IN),
                 c.getInt(15).coerceIn(0, 3),
                 c.getString(16),
+                if (c.isNull(17)) null else c.getLong(17),
             )) }
         }
 
@@ -628,6 +684,7 @@ class PassportDb(context: Context) : SQLiteOpenHelper(context, "passport.db", nu
             put("canonical_url", value.canonicalUrl)
             put("resolution_state", value.resolutionState.name)
             put("entry_source", TrackEntrySource.MANUAL.name)
+            if (value.stayDurationSeconds == null) putNull("stay_duration_seconds") else put("stay_duration_seconds", value.stayDurationSeconds)
         }
         return writableDatabase.insertOrThrow("tracks", null, values).also(::reconcileTrackWithSavedPlace)
     }
@@ -646,6 +703,7 @@ class PassportDb(context: Context) : SQLiteOpenHelper(context, "passport.db", nu
             put("original_url", value.originalUrl)
             put("canonical_url", value.canonicalUrl)
             put("resolution_state", value.resolutionState.name)
+            if (value.stayDurationSeconds == null) putNull("stay_duration_seconds") else put("stay_duration_seconds", value.stayDurationSeconds)
         }
         return writableDatabase.update(
             "tracks",

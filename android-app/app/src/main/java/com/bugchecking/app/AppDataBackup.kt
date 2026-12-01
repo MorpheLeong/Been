@@ -33,15 +33,18 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
-private const val BACKUP_SCHEMA_VERSION = 3
+private const val BACKUP_SCHEMA_VERSION = 4
 private const val BACKUP_MIME = "application/zip"
-private const val BACKUP_PREFIX = "Been-"
+private const val BACKUP_PREFIX = "Been-global-backup-"
+private const val LEGACY_BEEN_BACKUP_PREFIX = "Been-"
 private const val LEGACY_BACKUP_PREFIX = "BugChecking-"
 private const val CHANGE_BACKUP_PREFIX = "${BACKUP_PREFIX}change-"
 private const val LEGACY_CHANGE_BACKUP_PREFIX = "${LEGACY_BACKUP_PREFIX}change-"
-private const val LATEST_BACKUP_NAME = "${BACKUP_PREFIX}latest.bugchecking.zip"
+private const val LATEST_BACKUP_NAME = "${BACKUP_PREFIX}latest.zip"
+private const val LEGACY_BEEN_LATEST_BACKUP_NAME = "${LEGACY_BEEN_BACKUP_PREFIX}latest.bugchecking.zip"
 private const val LEGACY_LATEST_BACKUP_NAME = "${LEGACY_BACKUP_PREFIX}latest.bugchecking.zip"
-private const val PREVIOUS_BACKUP_NAME = "${BACKUP_PREFIX}previous.bugchecking.zip"
+private const val PREVIOUS_BACKUP_NAME = "${BACKUP_PREFIX}previous.zip"
+private const val LEGACY_BEEN_PREVIOUS_BACKUP_NAME = "${LEGACY_BEEN_BACKUP_PREFIX}previous.bugchecking.zip"
 private const val LEGACY_PREVIOUS_BACKUP_NAME = "${LEGACY_BACKUP_PREFIX}previous.bugchecking.zip"
 private const val DAILY_BACKUP_PREFIX = "${BACKUP_PREFIX}daily-"
 private const val LEGACY_DAILY_BACKUP_PREFIX = "${LEGACY_BACKUP_PREFIX}daily-"
@@ -50,7 +53,7 @@ private const val PARTIAL_BACKUP_PREFIX = "${BACKUP_PREFIX}writing-"
 private const val MANIFEST_ENTRY = "backup.json"
 private const val AVATAR_ENTRY = "avatar.png"
 private const val CHECKSUM_ENTRY = "checksum.sha256"
-private const val MAX_MANIFEST_BYTES = 8 * 1024 * 1024
+private const val MAX_MANIFEST_BYTES = 64 * 1024 * 1024
 private const val MAX_AVATAR_BYTES = 32 * 1024 * 1024
 internal const val BACKUP_INTERVAL_MILLIS = 24L * 60L * 60L * 1000L
 internal const val BACKUP_CHANGE_DEBOUNCE_MILLIS = 3_000L
@@ -80,6 +83,7 @@ data class PassportBackupSnapshot(
     val qrs: List<PassportQr>,
     val places: List<SavedPlace> = emptyList(),
     val tracks: List<TrackPoint>,
+    val lifeJourneyJson: String? = null,
 )
 
 internal fun PassportBackupSnapshot.requireValid() {
@@ -112,8 +116,10 @@ internal fun PassportBackupSnapshot.requireValid() {
     require(tracks.all {
         it.name.isNotBlank() && it.lat.isFinite() && it.lat in -90.0..90.0 &&
             it.lon.isFinite() && it.lon in -180.0..180.0 && it.accuracy >= 0f && it.favoriteTier in 0..3 &&
-            (it.savedPlaceId == null || it.savedPlaceId in placeIds)
+            (it.savedPlaceId == null || it.savedPlaceId in placeIds) &&
+            (it.stayDurationSeconds == null || it.stayDurationSeconds >= 0L)
     }) { "备份中的轨迹数据无效" }
+    lifeJourneyJson?.let { require(JSONObject(it).optInt("format", 0) == 1) { "生活轨迹备份格式无效" } }
 }
 
 data class BackupPreferences(
@@ -160,10 +166,9 @@ internal fun automaticBackupKind(
     lastBackedRevision: Long,
     lastDailySuccessAt: Long,
     now: Long,
-): BackupKind? = when {
-    isBackupOverdue(lastDailySuccessAt, now) -> BackupKind.DAILY
-    currentRevision != lastBackedRevision -> BackupKind.LATEST
-    else -> null
+): BackupKind? {
+    @Suppress("UNUSED_VARIABLE") val compatibilityInputs = lastDailySuccessAt to now
+    return if (currentRevision != lastBackedRevision) BackupKind.LATEST else null
 }
 
 internal fun defaultBackupReason(kind: BackupKind): BackupReason = when (kind) {
@@ -187,7 +192,7 @@ internal fun backupsToPrune(
     prefix: String,
     retention: Int,
 ): List<BackupFileRecord> = files
-    .filter { it.name.startsWith(prefix) && it.name.endsWith(".bugchecking.zip") }
+    .filter { it.name.startsWith(prefix) && it.name.endsWith(".zip") }
     .sortedWith(compareByDescending<BackupFileRecord> { it.lastModified }.thenByDescending { it.name })
     .drop(retention)
 
@@ -310,7 +315,7 @@ object AppDataBackup {
             val preferences = preferences(context)
             val folder = preferences.folderUri ?: error("请先选择备份文件夹")
             try {
-                val db = PassportDb(context.applicationContext)
+                val db = PassportDb.shared(context.applicationContext)
                 val capture = try { db.backupCapture() } finally { db.close() }
                 val snapshot = capture.snapshot
                 snapshot.requireValid()
@@ -323,10 +328,10 @@ object AppDataBackup {
                 val timestamp = SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.US).format(Date(now))
                 val requestedName = when (kind) {
                     BackupKind.LATEST -> LATEST_BACKUP_NAME
-                    BackupKind.DAILY -> "$DAILY_BACKUP_PREFIX$timestamp.bugchecking.zip"
-                    BackupKind.MILESTONE -> "$MILESTONE_BACKUP_PREFIX${reason.fileTag}-$timestamp.bugchecking.zip"
-                    BackupKind.MANUAL -> "${BACKUP_PREFIX}manual-$timestamp.bugchecking.zip"
-                    BackupKind.CHANGE -> "$CHANGE_BACKUP_PREFIX$timestamp.bugchecking.zip"
+                    BackupKind.DAILY -> "$DAILY_BACKUP_PREFIX$timestamp.zip"
+                    BackupKind.MILESTONE -> "$MILESTONE_BACKUP_PREFIX${reason.fileTag}-$timestamp.zip"
+                    BackupKind.MANUAL -> "${BACKUP_PREFIX}manual-$timestamp.zip"
+                    BackupKind.CHANGE -> "$CHANGE_BACKUP_PREFIX$timestamp.zip"
                 }
                 runCatching { cleanStalePartialBackups(context, folder, now) }
                 val partial = writePartialArchive(context, folder, now, manifest, avatar, checksum)
@@ -341,7 +346,6 @@ object AppDataBackup {
                     BackupKind.DAILY -> {
                         runCatching {
                             pruneBackups(context, folder, DAILY_BACKUP_PREFIX, DAILY_BACKUP_RETENTION)
-                            pruneBackups(context, folder, LEGACY_DAILY_BACKUP_PREFIX, DAILY_BACKUP_RETENTION)
                         }
                         val latestPartial = writePartialArchive(context, folder, now, manifest, avatar, checksum)
                         rotateLatestBackup(context, folder, latestPartial)
@@ -431,12 +435,9 @@ object AppDataBackup {
     }
 
     suspend fun restore(context: Context, uri: Uri) {
-        if (preferences(context).folderUri != null) {
-            backupNow(context, BackupKind.MILESTONE, BackupReason.BEFORE_RESTORE)
-        }
         backupMutex.withLock { withContext(Dispatchers.IO) {
             val decoded = readArchive(context, uri)
-            val oldAvatar = PassportDb(context.applicationContext).use { it.profile().avatarPath }
+            val oldAvatar = PassportDb.shared(context.applicationContext).use { it.profile().avatarPath }
             var newAvatar: File? = null
             try {
                 if (decoded.avatar != null) {
@@ -455,7 +456,7 @@ object AppDataBackup {
                 val snapshot = decoded.snapshot.copy(
                     profile = decoded.snapshot.profile.copy(avatarPath = newAvatar?.absolutePath),
                 )
-                PassportDb(context.applicationContext).use { it.restoreBackup(snapshot) }
+                PassportDb.shared(context.applicationContext).use { it.restoreBackup(snapshot) }
                 oldAvatar?.let(::File)?.takeIf { it.absolutePath != newAvatar?.absolutePath }?.delete()
             } catch (error: Throwable) {
                 newAvatar?.delete()
@@ -499,10 +500,10 @@ object AppDataBackup {
     private fun rotateLatestBackup(context: Context, treeUri: Uri, partial: Uri) {
         val resolver = context.contentResolver
         val before = folderDocuments(context, treeUri)
-        val latest = before.filter { it.name == LATEST_BACKUP_NAME || it.name == LEGACY_LATEST_BACKUP_NAME }
+        val latest = before.filter { it.name == LATEST_BACKUP_NAME }
             .maxWithOrNull(compareBy<BackupFileRecord> { it.lastModified }.thenBy { it.id })
         val previous = before.filter {
-            it.name == PREVIOUS_BACKUP_NAME || it.name == LEGACY_PREVIOUS_BACKUP_NAME
+            it.name == PREVIOUS_BACKUP_NAME
         }
 
         try {
@@ -526,33 +527,6 @@ object AppDataBackup {
             throw error
         }
 
-        // The first layered snapshot migrates one legacy change file into the previous slot.
-        // Only after latest + previous are protected are the remaining legacy change files removed.
-        val afterLatest = folderDocuments(context, treeUri)
-        val hasPrevious = afterLatest.any { it.name == PREVIOUS_BACKUP_NAME }
-        val legacyChanges = afterLatest
-            .filter {
-                (it.name.startsWith(CHANGE_BACKUP_PREFIX) || it.name.startsWith(LEGACY_CHANGE_BACKUP_PREFIX)) &&
-                    it.name.endsWith(".bugchecking.zip")
-            }
-            .sortedWith(compareByDescending<BackupFileRecord> { it.lastModified }.thenByDescending { it.name })
-        val previousReady = hasPrevious || legacyChanges.firstOrNull()?.let { legacy ->
-            DocumentsContract.renameDocument(
-                resolver,
-                documentUri(treeUri, legacy),
-                PREVIOUS_BACKUP_NAME,
-            ) != null
-        } == true
-        if (previousReady) {
-            folderDocuments(context, treeUri)
-                .filter {
-                    (it.name.startsWith(CHANGE_BACKUP_PREFIX) || it.name.startsWith(LEGACY_CHANGE_BACKUP_PREFIX)) &&
-                        it.name.endsWith(".bugchecking.zip")
-                }
-                .forEach { legacy ->
-                    runCatching { DocumentsContract.deleteDocument(resolver, documentUri(treeUri, legacy)) }
-                }
-        }
     }
 
     private fun pruneBackups(context: Context, treeUri: Uri, prefix: String, retention: Int) {
@@ -686,7 +660,7 @@ class AutomaticBackupWorker(context: Context, parameters: WorkerParameters) : Co
         val preferences = AppDataBackup.preferences(applicationContext)
         if (!preferences.automaticEnabled || preferences.folderUri == null) return Result.success()
         AppDataBackup.cleanStalePartialBackups(applicationContext)
-        val currentRevision = PassportDb(applicationContext).use(PassportDb::dataRevision)
+        val currentRevision = PassportDb.shared(applicationContext).use(PassportDb::dataRevision)
         val kind = automaticBackupKind(
             currentRevision = currentRevision,
             lastBackedRevision = preferences.lastBackedRevision,
@@ -734,6 +708,7 @@ private fun snapshotToJson(
             put("qrs", snapshot.qrs.size)
             put("places", snapshot.places.size)
             put("tracks", snapshot.tracks.size)
+            put("includesLifeJourney", snapshot.lifeJourneyJson != null)
         })
         put("profile", JSONObject().apply {
             put("nickname", snapshot.profile.nickname)
@@ -775,8 +750,10 @@ private fun snapshotToJson(
                 put("resolutionState", track.resolutionState.name); put("entrySource", track.entrySource.name)
                 put("favoriteTier", track.favoriteTier)
                 putNullable("savedPlaceId", track.savedPlaceId)
+                putNullable("stayDurationSeconds", track.stayDurationSeconds)
             })
         } })
+        snapshot.lifeJourneyJson?.let { put("lifeJourney", JSONObject(it)) }
     }
 
 private fun snapshotFromJson(root: JSONObject): PassportBackupSnapshot {
@@ -827,8 +804,10 @@ private fun snapshotFromJson(root: JSONObject): PassportBackupSnapshot {
                 entrySource = TrackEntrySource.valueOf(value.getString("entrySource")),
                 favoriteTier = value.getInt("favoriteTier"),
                 savedPlaceId = value.nullableString("savedPlaceId"),
+                stayDurationSeconds = value.nullableLong("stayDurationSeconds"),
             )
         } },
+        lifeJourneyJson = root.optJSONObject("lifeJourney")?.toString(),
     )
 }
 
