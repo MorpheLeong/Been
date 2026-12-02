@@ -1107,6 +1107,31 @@ class LifeJourneyRepository(private val db: PassportDb) : TimelineRepository, Jo
         arrayOf(JOURNEY_ALGORITHM_VERSION.toString()),
     ).use(android.database.Cursor::moveToFirst)
 
+    // The global discovery cursor may advance while an item is leased. Its persisted input
+    // watermark must still drive a continuation after publication or process recovery.
+    private fun hasUnpublishedOngoingLocationProgress(endUtcMillis: Long): Boolean {
+        val marks = db.readableDatabase.rawQuery(
+            """SELECT c.last_location_id,c.state FROM visit_episode v
+                JOIN journey_derivation_item i ON i.id=v.derivation_item_id
+                JOIN detector_checkpoint c ON c.detector='derivation-input:'||i.id
+                WHERE v.is_ongoing=1 AND c.algorithm_version=?
+                AND NOT EXISTS(SELECT 1 FROM tracking_event e
+                    WHERE e.event_type='CANDIDATE_HANDED_OFF' AND e.stay_id=v.id)""",
+            arrayOf(JOURNEY_ALGORITHM_VERSION.toString()),
+        ).use { c -> buildList { while (c.moveToNext()) {
+            val end = runCatching { JSONObject(c.getString(1)).getLong("end") }.getOrNull()
+            if (end != null) add(c.getLong(0) to end)
+        } } }
+        return marks.any { (locationId, end) ->
+            db.readableDatabase.rawQuery(
+                """SELECT 1 FROM location_sample l WHERE l.id>? AND l.utc_millis>? AND l.utc_millis<=?
+                    AND EXISTS(SELECT 1 FROM tracking_event e
+                        WHERE e.sample_id=l.id AND e.event_type='LOCATION_FRESH') LIMIT 1""",
+                arrayOf(locationId.toString(), end.toString(), endUtcMillis.toString()),
+            ).use(android.database.Cursor::moveToFirst)
+        }
+    }
+
     fun hasUnselectedFactsBetween(startUtcMillis: Long, endUtcMillis: Long): Boolean {
         val cursor = derivationCursor()
         return db.readableDatabase.rawQuery(
@@ -1121,7 +1146,7 @@ class LifeJourneyRepository(private val db: PassportDb) : TimelineRepository, Jo
                 cursor.activityId.toString(), startUtcMillis.toString(), endUtcMillis.toString(),
                 cursor.eventId.toString(), startUtcMillis.toString(), endUtcMillis.toString(),
             ),
-        ).use { it.moveToFirst() && it.getInt(0) != 0 }
+        ).use { it.moveToFirst() && it.getInt(0) != 0 } || hasUnpublishedOngoingLocationProgress(endUtcMillis)
     }
 
     @Synchronized
@@ -1328,6 +1353,9 @@ class LifeJourneyRepository(private val db: PassportDb) : TimelineRepository, Jo
             } }
             // Re-read inside the transaction: discovery, cursor and dependencies see one database generation.
             val discovery = readReplaySnapshot(snapshot.rangeStartUtcMillis, snapshot.rangeEndUtcMillis)
+            val ongoingIds = rawQuery(
+                "SELECT derivation_item_id FROM visit_episode WHERE is_ongoing=1 AND derivation_item_id IS NOT NULL", null,
+            ).use { c -> buildSet { while (c.moveToNext()) add(c.getString(0)) } }
             val selected = DefaultJourneyEvidenceSelector(historicalCutoffs = historicalCutoffs,
                 compareEvidenceDigests = false).select(discovery, before.values.toList(), derivationCursor(), nowUtcMillis)
             var changes = 0
@@ -1346,7 +1374,13 @@ class LifeJourneyRepository(private val db: PassportDb) : TimelineRepository, Jo
                 val locationMark = checkpoint?.lastLocationId ?: cursor.locationId
                 val activityMark = checkpoint?.lastActivityId ?: cursor.activityId
                 val eventMark = manifest?.optLong("event") ?: cursor.eventId
-                val changed = discovery.locations.any { it.id > locationMark && it.utcMillis in rangeStart..rangeEnd } ||
+                // A frozen manifest bounds the previous calculation, not future progress of an
+                // ongoing stay. Only admitted fresh location facts can request its extension.
+                val ongoingProgress = candidate.id in ongoingIds && candidate.resultId !in historicalCutoffs &&
+                    manifest != null && discovery.locations.any {
+                        it.id > locationMark && it.utcMillis > rangeEnd && it.utcMillis <= nowUtcMillis
+                    }
+                val changed = ongoingProgress || discovery.locations.any { it.id > locationMark && it.utcMillis in rangeStart..rangeEnd } ||
                     discovery.activities.any { it.id > activityMark && it.utcMillis in rangeStart..rangeEnd } ||
                     discovery.events.any { it.id > eventMark && (it.utcMillis in rangeStart..rangeEnd ||
                         (candidate.resultId != null && it.stayId == candidate.resultId)) }

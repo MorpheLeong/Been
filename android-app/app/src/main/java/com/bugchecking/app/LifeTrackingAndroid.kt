@@ -61,6 +61,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.withLock
 import java.time.Instant
 import java.time.ZoneId
 import java.util.UUID
@@ -1334,7 +1335,7 @@ class LifeJourneyProcessingWorker(
     appContext: Context,
     params: WorkerParameters,
 ) : CoroutineWorker(appContext, params) {
-    override suspend fun doWork(): Result = runCatching {
+    override suspend fun doWork(): Result = processingMutex.withLock { runCatching {
         val db = PassportDb.shared(applicationContext)
         val repository = LifeJourneyRepository(db)
         val settings = repository.settings()
@@ -1417,9 +1418,12 @@ class LifeJourneyProcessingWorker(
         applicationContext.sendBroadcast(
             Intent(LifeTrackingCoordinator.ACTION_STATE_CHANGED).setPackage(applicationContext.packageName),
         )
-    }.fold(onSuccess = { Result.success() }, onFailure = { Result.retry() })
+    }.fold(onSuccess = { Result.success() }, onFailure = { Result.retry() }) }
 
     companion object {
+        // Periodic recovery and ordinary work use different WorkManager names. Both must
+        // execute the existing inference/publisher pipeline serially in this process.
+        private val processingMutex = kotlinx.coroutines.sync.Mutex()
         private const val MAX_ITEMS_PER_RUN = 32
         private const val MAX_PROCESSING_MILLIS = 8_000L
         private const val DERIVATION_CONTEXT_MILLIS = 20 * 60_000L
@@ -1427,21 +1431,9 @@ class LifeJourneyProcessingWorker(
         private const val UNIQUE_STAY_CONFIRMATION = "life-journey-stay-confirmation"
         const val UNIQUE_RECOVERY_WORK = "life-journey-periodic-recovery"
         private const val KEY_SCHEDULED_FOR = "scheduled_for_utc"
-        fun enqueue(context: Context) {
-            WorkManager.getInstance(context).enqueueUniqueWork(
-                UNIQUE_WORK,
-                ExistingWorkPolicy.KEEP,
-                OneTimeWorkRequestBuilder<LifeJourneyProcessingWorker>().build(),
-            )
-        }
+        fun enqueue(context: Context) = JourneyProcessingEnqueuer.enqueue(context)
 
-        private fun enqueueContinuation(context: Context) {
-            WorkManager.getInstance(context).enqueueUniqueWork(
-                UNIQUE_WORK,
-                ExistingWorkPolicy.APPEND_OR_REPLACE,
-                OneTimeWorkRequestBuilder<LifeJourneyProcessingWorker>().build(),
-            )
-        }
+        private fun enqueueContinuation(context: Context) = JourneyProcessingEnqueuer.enqueue(context)
 
         fun ensurePeriodicRecovery(context: Context) {
             WorkManager.getInstance(context).enqueueUniquePeriodicWork(
