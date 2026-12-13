@@ -31,6 +31,7 @@ data class MovementSegmentationConfig(
     val maxNoiseAllowanceMeters: Double = 50.0,
     val activityConfidenceThreshold: Int = 60,
     val activityEvidenceMaxAgeMillis: Long = 5 * 60_000L,
+    val primaryActivityProtectionMillis: Long = 2 * 60_000L,
 )
 
 data class MovementEvidencePoint(
@@ -63,12 +64,21 @@ internal fun resolvedStayStartUtc(
     detection: StayDetection,
     observations: List<ActivityObservation>,
     maximumSearchMillis: Long = 20 * 60_000L,
-): Long = observations.asSequence()
-    .filter { it.type == MotionType.STILL && it.confidence >= 60 }
-    .filter { it.utcMillis in detection.startedAtUtcMillis..(detection.startedAtUtcMillis + maximumSearchMillis) }
-    .minByOrNull(ActivityObservation::utcMillis)
-    ?.utcMillis
-    ?: detection.startedAtUtcMillis
+): Long {
+    val stayEndCeiling = when {
+        detection.completedAtUtcMillis != null -> detection.completedAtUtcMillis
+        detection.state == StayDetectionState.COMPLETED_STAY -> detection.lastInsideUtcMillis
+        else -> Long.MAX_VALUE
+    }
+    val searchEndUtcMillis = min(detection.startedAtUtcMillis + maximumSearchMillis, stayEndCeiling)
+    if (searchEndUtcMillis < detection.startedAtUtcMillis) return detection.startedAtUtcMillis
+    return observations.asSequence()
+        .filter { it.type == MotionType.STILL && it.confidence >= 60 }
+        .filter { it.utcMillis in detection.startedAtUtcMillis..searchEndUtcMillis }
+        .minByOrNull(ActivityObservation::utcMillis)
+        ?.utcMillis
+        ?: detection.startedAtUtcMillis
+}
 
 /** Cleans immutable location facts before they participate in movement inference. */
 class MovementEvidencePreprocessor(
@@ -170,9 +180,16 @@ class MovementWindower(
                     (right.effectiveDistanceFromPreviousMeters ?: 0.0) * overlap /
                         (right.sample.utcMillis - left.sample.utcMillis).coerceAtLeast(1L)
                 }
-                val activity = activityAt(relevantObservations, cursor + (end - cursor) / 2)
+                val speedP50 = percentile(speeds, 0.5)
+                val speedP85 = percentile(speeds, 0.85)
+                val activity = activityAt(
+                    relevantObservations,
+                    cursor + (end - cursor) / 2,
+                    speedP50,
+                    speedP85,
+                )
                 windows += MovementWindow(cursor, end, members.map { it.sample.id },
-                    percentile(speeds, 0.5), percentile(speeds, 0.85), distance,
+                    speedP50, speedP85, distance,
                     activity?.type, activity?.confidence ?: 0,
                     support.size < 2 || support.any { it.second.sample.utcMillis - it.first.sample.utcMillis > config.baseWindowMillis },
                     chainId = chain.first().sample.id.takeIf { it > 0L } ?: first)
@@ -182,9 +199,40 @@ class MovementWindower(
         }
     }
 
-    private fun activityAt(observations: List<ActivityObservation>, utcMillis: Long): ActivityObservation? =
-        observations.lastOrNull { it.utcMillis <= utcMillis }
-            ?.takeIf { utcMillis - it.utcMillis <= config.activityEvidenceMaxAgeMillis }
+    private fun activityAt(
+        observations: List<ActivityObservation>,
+        utcMillis: Long,
+        speedP50MetersPerSecond: Double?,
+        speedP85MetersPerSecond: Double?,
+    ): ActivityObservation? {
+        val eligible = observations.filter {
+            it.utcMillis <= utcMillis &&
+                utcMillis - it.utcMillis <= config.activityEvidenceMaxAgeMillis &&
+                it.type != MotionType.UNKNOWN &&
+                it.confidence >= config.activityConfidenceThreshold
+        }
+        if (eligible.isEmpty()) return null
+
+        val latestPrimary = eligible.lastOrNull { it.source in primaryActivitySources }
+        val latestAuxiliary = eligible.lastOrNull { it.source !in primaryActivitySources }
+
+        if (latestPrimary == null) return latestAuxiliary
+        if (latestAuxiliary == null || latestPrimary.utcMillis >= latestAuxiliary.utcMillis) return latestPrimary
+
+        // An auxiliary step signal can wake a walk out of STILL, or take over after an aging
+        // primary mode once measured speed clearly matches walking. It must not overwrite a
+        // fresh high-authority GMS cycling/vehicle/running classification.
+        if (latestAuxiliary.source == ActivityObservationSource.SYSTEM_STEP) {
+            if (latestPrimary.type == MotionType.STILL) return latestAuxiliary
+            val primaryAged = utcMillis - latestPrimary.utcMillis > config.primaryActivityProtectionMillis
+            val walkingSpeedCorroborated = speedP50MetersPerSecond != null &&
+                speedP85MetersPerSecond != null &&
+                speedP50MetersPerSecond <= 2.0 &&
+                speedP85MetersPerSecond <= 2.4
+            if (primaryAged && walkingSpeedCorroborated) return latestAuxiliary
+        }
+        return latestPrimary
+    }
 
     private fun percentile(values: List<Double>, fraction: Double): Double? {
         if (values.isEmpty()) return null
@@ -192,6 +240,14 @@ class MovementWindower(
         val lower = values[rank.toInt()]
         val upper = values[kotlin.math.ceil(rank).toInt()]
         return lower + (upper - lower) * (rank - rank.toInt())
+    }
+
+    private companion object {
+        val primaryActivitySources = setOf(
+            ActivityObservationSource.USER_CORRECTION,
+            ActivityObservationSource.GMS_TRANSITION,
+            ActivityObservationSource.GMS_SAMPLE,
+        )
     }
 }
 
