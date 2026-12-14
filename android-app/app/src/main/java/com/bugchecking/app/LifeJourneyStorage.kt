@@ -2043,6 +2043,19 @@ class LifeJourneyRepository(private val db: PassportDb) : TimelineRepository, Jo
         ))
     }
 
+    fun suppressMovement(segment: JourneySegment) {
+        val existing = stayUserEdits(listOf(segment.id))[segment.id]
+        saveStayUserEdit(existing?.copy(suppressed = true, updatedAtUtcMillis = System.currentTimeMillis()) ?: StayUserEdit(
+            segmentId = segment.id,
+            name = "",
+            arrivalUtcMillis = segment.startUtcMillis,
+            latitude = segment.simplifiedRoute.firstOrNull()?.latitude ?: 0.0,
+            longitude = segment.simplifiedRoute.firstOrNull()?.longitude ?: 0.0,
+            accuracyMeters = 0f,
+            suppressed = true,
+        ))
+    }
+
     @Synchronized
     fun correctionsForSegment(segmentId: String): List<JourneyCorrection> = db.readableDatabase.rawQuery(
         """SELECT id,segment_id,corrected_motion_type,corrected_place_name,corrected_start_utc,

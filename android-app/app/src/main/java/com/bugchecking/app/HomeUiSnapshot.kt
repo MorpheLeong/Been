@@ -61,7 +61,7 @@ internal fun readHomeUiSnapshot(db: PassportDb, context: android.content.Context
         checkpoint(); val incomingEdits = repository.stayUserEdits(segments.map { it.id })
         val edits = previous?.edits?.takeIf { it == incomingEdits } ?: incomingEdits
         val zone = java.time.ZoneId.systemDefault()
-        checkpoint(); val timeline = if (previous != null && previous.zone == zone.id && previous.tracks === tracks && previous.segments === segments && previous.edits === edits) previous.timeline else composedLifeTimeline(tracks, segments, edits, zone)
+        checkpoint(); val timeline = if (previous != null && previous.zone == zone.id && previous.tracks === tracks && previous.segments === segments && previous.edits === edits && previous.regions === regions) previous.timeline else composedLifeTimeline(tracks, segments, edits, zone, regions)
         checkpoint(); val revision = db.dataRevision()
         database.setTransactionSuccessful()
         return HomeUiSnapshot(destinations,qrs,tracks,places,profile,volume,timeout,settings,runtime,segments,regions,edits,timeline,revision,zone.id)

@@ -45,14 +45,20 @@ internal sealed interface LifeTimelineEntry {
     val stableKey: String
     val timeUtcMillis: Long
 
-    data class CheckIn(val track: TrackPoint) : LifeTimelineEntry {
+    data class CheckIn(
+        val track: TrackPoint,
+        val mergedStayStartUtcMillis: Long? = null,
+        val mergedStayDurationMillis: Long? = null,
+    ) : LifeTimelineEntry {
         override val stableKey: String = "checkin-${track.id}"
-        override val timeUtcMillis: Long = track.time
+        override val timeUtcMillis: Long = mergedStayStartUtcMillis ?: track.time
     }
 
     data class Segment(val segment: JourneySegment, val stayEdit: StayUserEdit? = null, val display: JourneyDisplayEvent? = null) : LifeTimelineEntry {
         override val stableKey: String = display?.key ?: "segment-${segment.id}"
-        override val timeUtcMillis: Long = display?.takeIf { it.ignoredStays.isNotEmpty() }?.startUtcMillis ?: if (segment.localDate != null) segment.startUtcMillis
+        override val timeUtcMillis: Long = display?.takeIf {
+            it.sources.size > 1 || it.ignoredStays.isNotEmpty() || it.ignoredMovements.isNotEmpty()
+        }?.startUtcMillis ?: if (segment.localDate != null) segment.startUtcMillis
             else stayEdit?.arrivalUtcMillis ?: segment.startUtcMillis
     }
 
@@ -70,11 +76,37 @@ internal fun visibleLifeJourneySegments(
 }
 
 internal fun composedLifeTimeline(
-    tracks: List<TrackPoint>, segments: List<JourneySegment>, edits: Map<String, StayUserEdit>,
+    tracks: List<TrackPoint>,
+    segments: List<JourneySegment>,
+    edits: Map<String, StayUserEdit>,
     zone: ZoneId = ZoneId.systemDefault(),
+    regions: Map<String, StayRegion> = emptyMap(),
 ): List<LifeTimelineDay> {
-    val entries = tracks.map(LifeTimelineEntry::CheckIn) + composeJourneyDisplay(segments, edits, tracks.map { it.time }, zone)
-        .map { event -> LifeTimelineEntry.Segment(event.sources.first(), edits[event.sources.first().id], event) }
+    val displayEvents = composeJourneyDisplay(segments, edits, tracks.map { it.time }, zone, regions)
+    val mergedStayKeys = mutableSetOf<String>()
+    val checkInEntries = tracks.map { track ->
+        val matchedStay = displayEvents.firstOrNull { event ->
+            event.key !in mergedStayKeys && stayMatchesConfirmedCheckIn(event, track, edits, regions)
+        }
+        if (matchedStay != null) {
+            mergedStayKeys += matchedStay.key
+            LifeTimelineEntry.CheckIn(
+                track = track,
+                mergedStayStartUtcMillis = matchedStay.startUtcMillis,
+                mergedStayDurationMillis = matchedStay.elapsedMillis,
+            )
+        } else {
+            LifeTimelineEntry.CheckIn(track)
+        }
+    }
+    val segmentEntries = displayEvents
+        .filter { it.key !in mergedStayKeys }
+        .map { event ->
+            val primaryEdit = event.sources.firstNotNullOfOrNull { edits[it.id]?.takeUnless(StayUserEdit::suppressed) }
+                ?: edits[event.sources.first().id]
+            LifeTimelineEntry.Segment(event.sources.first(), primaryEdit, event)
+        }
+    val entries = checkInEntries + segmentEntries
     return entries.groupBy { Instant.ofEpochMilli(it.timeUtcMillis).atZone(zone).toLocalDate() }
         .entries.sortedByDescending { it.key }.map { (date, rows) ->
             LifeTimelineDay(date, rows.sortedWith(compareByDescending<LifeTimelineEntry> { it.timeUtcMillis }.thenBy { it.stableKey }))
@@ -119,7 +151,7 @@ internal fun LifeTrackingSuggestionCard(
             Icon(Icons.Default.Route, contentDescription = null)
             Text("选择你的记录模式", style = MaterialTheme.typography.titleMedium)
             Text(
-                if (backgroundReady) "切换到生活轨迹模式后，Been 会全天低功耗记录移动与停留；手动打卡仍然可用。"
+                if (backgroundReady) "切换到生活轨迹模式后，Been 会全天低功耗记录移动与停留；手动打点仍然可用。"
                 else "生活轨迹模式需要系统定位权限。也可以保留手动打卡模式，之后再从设置切换。",
                 style = MaterialTheme.typography.bodyMedium,
             )
@@ -132,25 +164,38 @@ internal fun LifeTrackingSuggestionCard(
     }
 }
 
+internal fun resolveStayDisplayDurationMillis(
+    segment: JourneySegment,
+    edit: StayUserEdit?,
+    display: JourneyDisplayEvent?,
+): Long {
+    val isMerged = display != null && (display.sources.size > 1 || display.ignoredStays.isNotEmpty() || display.ignoredMovements.isNotEmpty())
+    return if (!isMerged && edit?.stayDurationSeconds != null) {
+        edit.stayDurationSeconds * 1000L
+    } else {
+        display?.elapsedMillis ?: (segment.endUtcMillis - segment.startUtcMillis)
+    }
+}
+
 @Composable
 internal fun LifeSegmentContent(segment: JourneySegment, edit: StayUserEdit? = null, display: JourneyDisplayEvent? = null) {
-    val title = edit?.name?.takeIf(String::isNotBlank) ?: segmentTitle(segment)
+    val title = display?.displayPlaceName ?: edit?.name?.takeIf(String::isNotBlank) ?: segmentTitle(segment)
+    val isOngoing = display?.sources?.any(JourneySegment::isOngoing) ?: segment.isOngoing
     val detail = when (segment.kind) {
         SegmentKind.STAY -> when {
-            segment.isOngoing -> "停留中"
-            edit?.stayDurationSeconds != null -> formatStayDurationSeconds(edit.stayDurationSeconds)
-            else -> formatStayDurationSeconds((segment.endUtcMillis - segment.startUtcMillis) / 1000L)
+            isOngoing -> "停留中"
+            else -> formatFriendlyDuration(resolveStayDisplayDurationMillis(segment, edit, display))
         }
-        SegmentKind.MOVEMENT -> if (segment.isOngoing) {
-            "移动中 · ${formatDistance(segment.distanceMeters)}"
+        SegmentKind.MOVEMENT -> if (isOngoing) {
+            "移动中 · ${formatDistance(display?.recordedDistanceMeters ?: segment.distanceMeters)}"
         } else {
-            "${formatDuration(segment.endUtcMillis - segment.startUtcMillis)} · ${formatDistance(segment.distanceMeters)}"
+            "${formatFriendlyDuration(display?.elapsedMillis ?: (segment.endUtcMillis - segment.startUtcMillis))} · ${formatDistance(display?.recordedDistanceMeters ?: segment.distanceMeters)}"
         }
-        SegmentKind.GAP -> "${formatDuration(segment.endUtcMillis - segment.startUtcMillis)} · 数据不完整"
+        SegmentKind.GAP -> "${formatFriendlyDuration(segment.endUtcMillis - segment.startUtcMillis)} · 数据不完整"
     }
-    val arrivalTime = formatLifeJourneyClockTime(
-        if (segment.localDate != null) segment.startUtcMillis else edit?.arrivalUtcMillis ?: segment.startUtcMillis,
-    )
+    val isMerged = display != null && (display.sources.size > 1 || display.ignoredStays.isNotEmpty() || display.ignoredMovements.isNotEmpty())
+    val startUtc = display?.takeIf { isMerged }?.startUtcMillis ?: if (segment.localDate != null) segment.startUtcMillis else edit?.arrivalUtcMillis ?: segment.startUtcMillis
+    val arrivalTime = formatLifeJourneyClockTime(startUtc)
     val displayedArrivalTime = if (segment.startBoundaryQuality == BoundaryQuality.APPROXIMATE) "约$arrivalTime" else arrivalTime
     Column(
         Modifier.fillMaxWidth().padding(
@@ -161,10 +206,6 @@ internal fun LifeSegmentContent(segment: JourneySegment, edit: StayUserEdit? = n
     ) {
         Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Text("$displayedArrivalTime · $detail", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        if (display != null && display.ignoredStays.isNotEmpty()) {
-            Text(journeyContextText(display), style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
     }
 }
 
@@ -178,6 +219,7 @@ internal fun MovementJourneyLine(
     segment: JourneySegment,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    textOverride: String? = null,
 ) {
     require(segment.kind == SegmentKind.MOVEMENT)
     Row(
@@ -192,7 +234,7 @@ internal fun MovementJourneyLine(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            movementLineText(segment),
+            textOverride ?: timelineMovementLineText(segment),
             style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
@@ -207,6 +249,7 @@ internal fun MovementModeEditorSheet(
     segment: JourneySegment,
     onDismiss: () -> Unit,
     onSelected: (MotionType) -> Unit,
+    onIgnore: (() -> Unit)? = null,
 ) {
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = MaterialTheme.colorScheme.surface) {
         Column(
@@ -219,7 +262,7 @@ internal fun MovementModeEditorSheet(
             Text("修改出行方式", style = MaterialTheme.typography.titleLarge)
             Text(
                 "${formatLifeJourneyClockTime(segment.startUtcMillis)} · " +
-                    movementTimingText(segment),
+                    timelineMovementTimingText(segment),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = PassportSpacing.xxs, bottom = PassportSpacing.sm),
@@ -238,8 +281,26 @@ internal fun MovementModeEditorSheet(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     RadioButton(selected = segment.motionType == type, onClick = null)
-                    Text(movementModeLabel(type), style = MaterialTheme.typography.bodyLarge)
+                    Text(timelineModeLabel(type), style = MaterialTheme.typography.bodyLarge)
                 }
+            }
+            if (onIgnore != null) {
+                HorizontalDivider(
+                    modifier = Modifier.padding(vertical = PassportSpacing.sm),
+                    color = MaterialTheme.colorScheme.outlineVariant,
+                )
+                TextButton(
+                    onClick = onIgnore,
+                    shape = PassportTokens.shapes.buttonShape,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("忽略这段移动", color = MaterialTheme.colorScheme.error)
+                }
+                Text(
+                    "隐藏后，这段时间会自动并入相邻停留或行程，不会影响原始记录。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
     }
@@ -444,20 +505,84 @@ internal fun movementTimingText(segment: JourneySegment): String {
     return "${if (approximate) "约" else ""}${formatDuration(elapsed)}"
 }
 
+internal fun formatFriendlyDuration(millis: Long): String {
+    val safe = millis.coerceAtLeast(0L)
+    if (safe < 60_000L) return "< 1 分钟"
+    return formatDuration(safe)
+}
+
+internal fun timelineModeLabel(type: MotionType): String = when (type) {
+    MotionType.WALKING -> "步行"
+    MotionType.RUNNING -> "跑步"
+    MotionType.BICYCLE -> "骑行"
+    MotionType.VEHICLE -> "乘车"
+    MotionType.UNKNOWN -> "待确认"
+    MotionType.STILL -> "停留"
+}
+
+internal fun timelineMovementTimingText(segment: JourneySegment): String {
+    val elapsed = (segment.endUtcMillis - segment.startUtcMillis).coerceAtLeast(0L)
+    val approximate = segment.hasOnlyEndpointTiming() ||
+        segment.startBoundaryQuality == BoundaryQuality.APPROXIMATE ||
+        segment.endBoundaryQuality == BoundaryQuality.APPROXIMATE ||
+        (segment.coverageSpans.isNotEmpty() && segment.spatiallySupportedMovingMillis() < elapsed)
+    return "${if (approximate) "约" else ""}${formatFriendlyDuration(elapsed)}"
+}
+
+internal fun timelineMovementLineText(segment: JourneySegment): String = buildList {
+    add(timelineModeLabel(segment.motionType))
+    add(timelineMovementTimingText(segment))
+    val distance = maxOf(segment.distanceMeters, segment.minimumDistanceMeters)
+    if (distance > 0.0) add(formatDistance(distance))
+}.joinToString(" · ")
+
+internal fun timelineDisplayMovementText(display: JourneyDisplayEvent): String {
+    require(display.isMovement)
+    val mode = display.sources.first().motionType
+    val approximate = display.sources.any {
+        it.hasOnlyEndpointTiming() ||
+            it.startBoundaryQuality == BoundaryQuality.APPROXIMATE ||
+            it.endBoundaryQuality == BoundaryQuality.APPROXIMATE
+    }
+    val distance = maxOf(
+        display.recordedDistanceMeters,
+        display.sources.sumOf(JourneySegment::minimumDistanceMeters),
+    )
+    return buildList {
+        add(timelineModeLabel(mode))
+        add("${if (approximate) "约" else ""}${formatFriendlyDuration(display.elapsedMillis)}")
+        if (distance > 0.0) add(formatDistance(distance))
+    }.joinToString(" · ")
+}
+
 @Composable
 internal fun JourneyMovementContent(display: JourneyDisplayEvent, onSourceClick: (JourneySegment) -> Unit) {
     require(display.isMovement)
-    if (display.sources.size > 1 || display.ignoredStays.isNotEmpty()) {
-        val modes = display.sources.map { it.motionType }.distinct()
-        val title = if (modes.size == 1) "${movementModeLabel(modes.single())}行程" else "行程"
-        Text(title, style = MaterialTheme.typography.labelLarge,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = PassportTokens.content.cardHorizontalPadding))
-        Text(journeyContextText(display), style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = PassportTokens.content.cardHorizontalPadding))
-    }
-    display.sources.asReversed().forEach { source ->
-        MovementJourneyLine(segment = source, onClick = { onSourceClick(source) })
+    val modes = display.sources.map(JourneySegment::motionType).distinct()
+    if (modes.size == 1) {
+        val primary = display.sources.first()
+        MovementJourneyLine(
+            segment = primary,
+            onClick = { onSourceClick(primary) },
+            textOverride = timelineDisplayMovementText(display),
+        )
+    } else {
+        val runs = mutableListOf<MutableList<JourneySegment>>()
+        display.sources.forEach { source ->
+            if (runs.lastOrNull()?.lastOrNull()?.motionType == source.motionType) {
+                runs.last() += source
+            } else {
+                runs += mutableListOf(source)
+            }
+        }
+        runs.asReversed().forEach { run ->
+            val primary = run.first()
+            val runEvent = JourneyDisplayEvent(sources = run)
+            MovementJourneyLine(
+                segment = primary,
+                onClick = { onSourceClick(primary) },
+                textOverride = timelineDisplayMovementText(runEvent),
+            )
+        }
     }
 }

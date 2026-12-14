@@ -742,6 +742,10 @@ private fun PassportApp(
                                     lifeRepository.correctMovement(segment, motion)
                                     refresh()
                                 },
+                                ignoreMovement = { segment ->
+                                    lifeRepository.suppressMovement(segment)
+                                    refresh()
+                                },
                                 edit = { navController.navigate("${Routes.TrackEdit}/${it.id}") },
                                 favorite = { track, tier ->
                                     runCatching { db.setTrackFavoriteTier(track.id, tier) }
@@ -793,6 +797,10 @@ private fun PassportApp(
                         editStay = { stayId -> navController.navigate("${Routes.StayEdit}/$stayId") },
                         correctMovement = { segment, motion ->
                             lifeRepository.correctMovement(segment, motion)
+                            refresh()
+                        },
+                        ignoreMovement = { segment ->
+                            lifeRepository.suppressMovement(segment)
                             refresh()
                         },
                         edit = { navController.navigate("${Routes.TrackEdit}/${it.id}") },
@@ -1075,7 +1083,7 @@ private fun PassportApp(
                         navController.popBackStack()
                     },
                     deleteDialogTitle = "忽略此自动停留？",
-                    deleteDialogDescription = "这条自动停留将从时间线隐藏，后续重算也不会重新出现。原始采样仍保留到清理期限。",
+                    deleteDialogDescription = "隐藏后，这段时间会自动并入前后行程或停留，不会影响原始记录。",
                     deleteContentDescription = "忽略此自动停留",
                     onSave = { draft ->
                         lifeRepository.saveStayUserEdit(StayUserEdit(
@@ -1971,6 +1979,7 @@ private fun TracksPage(
     onDismissSuggestion: () -> Unit,
     editStay: (String) -> Unit,
     correctMovement: (JourneySegment, MotionType) -> Unit,
+    ignoreMovement: (JourneySegment) -> Unit = {},
     edit: (TrackPoint) -> Unit,
     favorite: (TrackPoint, Int) -> Boolean,
     preparedTimeline: List<LifeTimelineDay>,
@@ -2117,8 +2126,10 @@ private fun TracksPage(
                                             overflow = TextOverflow.Ellipsis)
                                         Text(
                                             buildList {
-                                                add(timeFormat.format(Date(row.time)))
-                                                row.stayDurationSeconds?.let { add(formatStayDurationSeconds(it)) }
+                                                add(timeFormat.format(Date(entry.mergedStayStartUtcMillis ?: row.time)))
+                                                val durationMillis = entry.mergedStayDurationMillis
+                                                    ?: row.stayDurationSeconds?.times(1000L)
+                                                durationMillis?.let { add(formatFriendlyDuration(it)) }
                                             }.joinToString(" · "),
                                             style = MaterialTheme.typography.bodySmall, color = contentColor.copy(alpha = 0.78f),
                                             modifier = Modifier.padding(end = 56.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -2135,6 +2146,10 @@ private fun TracksPage(
         MovementModeEditorSheet(
             segment = segment,
             onDismiss = { editingMovement = null },
+            onIgnore = {
+                editingMovement = null
+                ignoreMovement(segment)
+            },
             onSelected = { selected ->
                 editingMovement = null
                 if (selected != segment.motionType && segment.confidence >= 60 &&

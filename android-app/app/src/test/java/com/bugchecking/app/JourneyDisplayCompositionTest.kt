@@ -38,24 +38,29 @@ class JourneyDisplayCompositionTest {
     @Test fun differentModesRemainIndividuallyEditableAndCorrectionIsPreserved() {
         val a = move("a", 0, 5, MotionType.WALKING)
         val b = move("b", 5, 10).copy(inferenceSource = SegmentInferenceSource.USER_CORRECTION, confidence = 100)
-        val result = compose(listOf(a, b)).single()
-        assertEquals(listOf(MotionType.WALKING, MotionType.BICYCLE), result.sources.map { it.motionType })
-        assertSame(b, result.editingSource("b"))
-        assertEquals(SegmentInferenceSource.USER_CORRECTION, result.editingSource("b").inferenceSource)
+        val result = compose(listOf(a, b))
+        assertEquals(2, result.size)
+        assertEquals(listOf(MotionType.WALKING, MotionType.BICYCLE), result.map { it.sources.single().motionType })
+        assertSame(b, result[1].editingSource("b"))
+        assertEquals(SegmentInferenceSource.USER_CORRECTION, result[1].editingSource("b").inferenceSource)
     }
-    @Test fun staysAreNotMergedWithoutAnExplicitIgnore() {
+    @Test fun adjacentUnnamedStaysMergeWhileTripSeparatedStaysRemainSeparate() {
         assertEquals(3, compose(listOf(stay("home1", 0, 5), move("trip", 5, 7), stay("home2", 7, 12))).size)
-        assertEquals(2, compose(listOf(stay("a", 0, 5), stay("b", 5, 10))).size)
+        val merged = compose(listOf(stay("a", 0, 5), stay("b", 5, 10))).single()
+        assertEquals(0L, merged.startUtcMillis)
+        assertEquals(10 * 60_000L, merged.endUtcMillis)
+        assertEquals(listOf("a", "b"), merged.sources.map { it.id })
     }
-    @Test fun ignoredStayBetweenStaysBelongsToFollowingEnvelopeWithoutMergingThem() {
+    @Test fun ignoredStayBetweenCompatibleStaysMergesIntoOneContinuousStay() {
         val hidden = stay("ignored", 5, 7)
         val result = compose(listOf(stay("a", 0, 5), hidden, stay("b", 7, 12)), mapOf(hidden.id to edit(hidden)))
-        assertEquals(2, result.size)
-        assertEquals(5 * 60_000L, result.last().startUtcMillis)
-        assertEquals("b", result.last().sources.single().id)
-        assertEquals(7 * 60_000L, result.last().sources.single().startUtcMillis)
+        val merged = result.single()
+        assertEquals(0L, merged.startUtcMillis)
+        assertEquals(12 * 60_000L, merged.endUtcMillis)
+        assertEquals(listOf("a", "b"), merged.sources.map { it.id })
+        assertEquals(listOf(hidden), merged.ignoredStays)
     }
-    @Test fun mixedNeighborsPreferFollowingAndDoNotTurnStayIntoMovement() {
+    @Test fun mixedNeighborsPreferStaySideAndDoNotInflateMovement() {
         val hidden = stay("ignored", 5, 7)
         val result = compose(listOf(move("a", 0, 5), hidden, stay("b", 7, 12)), mapOf(hidden.id to edit(hidden)))
         assertEquals(2, result.size)
@@ -74,9 +79,12 @@ class JourneyDisplayCompositionTest {
         assertEquals(2, compose(listOf(move("a", 0, 5), hidden, move("b", 7, 10)),
             mapOf(hidden.id to edit(hidden)), listOf(6 * 60_000L)).size)
     }
-    @Test fun editedStayIsNotExtendedByAnIgnoredNeighbor() {
+    @Test fun stayWithExplicitCustomDurationIsNotExtendedByAnIgnoredNeighbor() {
         val hidden = stay("ignored", 5, 7); val next = stay("edited", 7, 10)
-        val result = compose(listOf(hidden, next), mapOf(hidden.id to edit(hidden), next.id to edit(next, false))).single()
+        val result = compose(
+            listOf(hidden, next),
+            mapOf(hidden.id to edit(hidden), next.id to edit(next, false).copy(stayDurationSeconds = 180L)),
+        ).single()
         assertEquals(7 * 60_000L, result.startUtcMillis)
         assertTrue(result.ignoredStays.isEmpty())
     }
