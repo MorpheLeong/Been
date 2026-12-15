@@ -518,6 +518,21 @@ internal fun clipMovementCoverage(span: MovementCoverageSpan, start: Long, end: 
     )
 }
 
+internal fun effectiveEvidenceInvalidationRangeEnd(
+    candidate: JourneyDerivationItem,
+    manifestEndUtcMillis: Long?,
+    historicalCutoffUtcMillis: Long?,
+    nowUtcMillis: Long,
+    contextMillis: Long = DerivationWindowPolicy.CONTEXT_MILLIS,
+): Long {
+    val logicalEnd = minOf(
+        candidate.endUtcMillis + contextMillis,
+        historicalCutoffUtcMillis ?: Long.MAX_VALUE,
+        nowUtcMillis,
+    )
+    return if (manifestEndUtcMillis == null) logicalEnd else max(manifestEndUtcMillis, logicalEnd)
+}
+
 internal fun clipMovement(segment: JourneySegment, start: Long, end: Long): JourneySegment {
     if (start == segment.startUtcMillis && end == segment.endUtcMillis) return segment
     val coverage = segment.coverageSpans.mapNotNull { clipMovementCoverage(it, start, end) }
@@ -527,6 +542,7 @@ internal fun clipMovement(segment: JourneySegment, start: Long, end: Long): Jour
         minimumDistanceMeters = coverage.maxOfOrNull(MovementCoverageSpan::minimumDistanceMeters) ?: 0.0,
         simplifiedRoute = coverage.filter { it.type == MovementCoverageType.OBSERVED_ROUTE }
             .flatMap(MovementCoverageSpan::geometry).distinct(),
+        isOngoing = segment.isOngoing && end == segment.endUtcMillis,
         coverageSpans = coverage,
         startBoundaryQuality = if (start == segment.startUtcMillis) segment.startBoundaryQuality else BoundaryQuality.APPROXIMATE,
         endBoundaryQuality = if (end == segment.endUtcMillis) segment.endBoundaryQuality else BoundaryQuality.APPROXIMATE,
@@ -553,7 +569,7 @@ internal fun reconcileMovementProposals(
     protected: List<Pair<Long, Long>>,
 ): List<JourneySegment> {
     val occupied = protected.toMutableList()
-    return proposals.sortedWith(
+    val reconciled = proposals.sortedWith(
         compareByDescending<JourneySegment> { it.algorithmVersion }
             .thenByDescending { it.coverageSpans.any { span -> span.type == MovementCoverageType.OBSERVED_ROUTE } }
             .thenByDescending { it.confidence }
@@ -565,6 +581,17 @@ internal fun reconcileMovementProposals(
             piece.copy(id = "${proposal.id}:part:${piece.startUtcMillis}:${piece.endUtcMillis}")
         }
     }.sortedBy(JourneySegment::startUtcMillis)
+    val latestProtectedStart = protected.maxOfOrNull { it.first } ?: Long.MIN_VALUE
+    val latestProtectedEnd = protected.maxOfOrNull { it.second } ?: Long.MIN_VALUE
+    return reconciled.mapIndexed { index, segment ->
+        if (!segment.isOngoing) segment
+        else {
+            val hasLaterMovement = index < reconciled.lastIndex
+            val hasLaterProtected = latestProtectedStart >= segment.endUtcMillis ||
+                latestProtectedEnd > segment.endUtcMillis
+            if (hasLaterMovement || hasLaterProtected) segment.copy(isOngoing = false) else segment
+        }
+    }
 }
 
 internal fun evidenceDigest(evidence: List<JourneyDerivationEvidence>, algorithmVersion: Int): String {

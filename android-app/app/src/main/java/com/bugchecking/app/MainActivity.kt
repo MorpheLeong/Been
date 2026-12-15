@@ -180,6 +180,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.draw.BlurredEdgeTreatment
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.alpha
@@ -213,6 +215,7 @@ import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -229,6 +232,7 @@ import androidx.navigation.NamedNavArgument
 import androidx.navigation.NavGraphBuilder
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import java.text.DateFormat
@@ -472,6 +476,14 @@ private fun NavGraphBuilder.detailComposable(
     content = content,
 )
 
+internal fun shouldConfirmMovementCorrection(
+    segment: JourneySegment,
+    selected: MotionType,
+): Boolean = segment.motionType != MotionType.UNKNOWN &&
+    selected != segment.motionType &&
+    segment.confidence >= 60 &&
+    segment.inferenceSource == SegmentInferenceSource.ALGORITHM
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PassportApp(
@@ -496,6 +508,8 @@ private fun PassportApp(
     var lastSyncedRevision by remember { mutableIntStateOf(0) }
     var statusOverlayMessage by remember { mutableStateOf<String?>(null) }
     var deviceStatusInitialized by remember { mutableStateOf(false) }
+    var overlayState by remember { mutableStateOf<TimelineCardOverlayState?>(null) }
+    var pendingMovementConflict by remember { mutableStateOf<Pair<JourneySegment, MotionType>?>(null) }
     val navController = rememberNavController()
     val appScope = rememberCoroutineScope()
     val lifeRepository = remember(db) { LifeJourneyRepository(db) }
@@ -658,7 +672,61 @@ private fun PassportApp(
     fun openProfile() {
         navController.navigate(Tab.Me.route) { launchSingleTop = true }
     }
+    val navBackStackEntry by navController.currentBackStackEntryAsState()
+    val currentRoute = navBackStackEntry?.destination?.route
+    LaunchedEffect(currentRoute, compact, primaryPagerState.currentPage) {
+        val onTracksTab = currentRoute == null || (
+            currentRoute == Tab.Tracks.route &&
+                (!compact || primaryNavigationTabs.getOrNull(primaryPagerState.currentPage) == Tab.Tracks)
+            )
+        if (!onTracksTab && overlayState != null) {
+            overlayState = null
+        }
+    }
+    LaunchedEffect(overlayState, lifeSegments, stayUserEdits) {
+        val reconciled = reconcileOverlayState(overlayState, lifeSegments, stayUserEdits)
+        if (reconciled != overlayState) {
+            overlayState = reconciled
+        }
+    }
+    LaunchedEffect(overlayState) {
+        val conflict = pendingMovementConflict
+        if (overlayState == null) {
+            pendingMovementConflict = null
+        } else if (conflict != null) {
+            val activeIds = (overlayState as? TimelineCardOverlayState.Movement)?.segmentIds.orEmpty()
+            if (conflict.first.id !in activeIds) {
+                pendingMovementConflict = null
+            }
+        }
+    }
+    val overlayVisible = overlayState != null
+    BackHandler(enabled = overlayVisible) {
+        overlayState = null
+    }
+    val animatedBlurRadius by animateDpAsState(
+        targetValue = if (overlayVisible) 12.dp else 0.dp,
+        animationSpec = tween(
+            durationMillis = if (overlayVisible) 240 else 200,
+            easing = if (overlayVisible) DetailEnterEasing else DetailExitEasing,
+        ),
+        label = "timeline overlay blur",
+    )
     Box(Modifier.fillMaxSize()) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .then(
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && animatedBlurRadius > 0.dp) {
+                        Modifier.blur(animatedBlurRadius, edgeTreatment = BlurredEdgeTreatment.Rectangle)
+                    } else {
+                        Modifier
+                    },
+                )
+                .semantics {
+                    if (overlayVisible) hideFromAccessibility()
+                },
+        ) {
         PrimaryPageBackdrop()
         NavHost(
             navController = navController,
@@ -737,14 +805,11 @@ private fun PassportApp(
                                 topContentPadding = topContentPadding,
                                 onEnablePassive = ::enablePassiveTracking,
                                 onDismissSuggestion = { lifeRepository.setOnboardingSeen(); refresh() },
-                                editStay = { stayId -> navController.navigate("${Routes.StayEdit}/$stayId") },
-                                correctMovement = { segment, motion ->
-                                    lifeRepository.correctMovement(segment, motion)
-                                    refresh()
+                                onOpenStayOverlay = { entry ->
+                                    overlayState = createStayOverlayState(entry)
                                 },
-                                ignoreMovement = { segment ->
-                                    lifeRepository.suppressMovement(segment)
-                                    refresh()
+                                onOpenMovementOverlay = { segments ->
+                                    overlayState = createMovementOverlayState(segments)
                                 },
                                 edit = { navController.navigate("${Routes.TrackEdit}/${it.id}") },
                                 favorite = { track, tier ->
@@ -794,14 +859,11 @@ private fun PassportApp(
                         topContentPadding = topContentPadding,
                         onEnablePassive = ::enablePassiveTracking,
                         onDismissSuggestion = { lifeRepository.setOnboardingSeen(); refresh() },
-                        editStay = { stayId -> navController.navigate("${Routes.StayEdit}/$stayId") },
-                        correctMovement = { segment, motion ->
-                            lifeRepository.correctMovement(segment, motion)
-                            refresh()
+                        onOpenStayOverlay = { entry ->
+                            overlayState = createStayOverlayState(entry)
                         },
-                        ignoreMovement = { segment ->
-                            lifeRepository.suppressMovement(segment)
-                            refresh()
+                        onOpenMovementOverlay = { segments ->
+                            overlayState = createMovementOverlayState(segments)
                         },
                         edit = { navController.navigate("${Routes.TrackEdit}/${it.id}") },
                         favorite = { track, tier ->
@@ -1172,6 +1234,60 @@ private fun PassportApp(
             else QrPresentScreen(qr = qr, onBack = { navController.popBackStack() })
         }
         }
+        }
+        TimelineCardOverlayLayer(
+            overlayState = overlayState,
+            segments = lifeSegments,
+            stayRegions = stayRegions,
+            stayUserEdits = stayUserEdits,
+            onDismiss = { overlayState = null },
+            onEditStay = { stayId ->
+                overlayState = null
+                navController.navigate("${Routes.StayEdit}/$stayId") {
+                    launchSingleTop = true
+                }
+            },
+            onSelectMovementMode = { segment, selected ->
+                if (selected == segment.motionType) return@TimelineCardOverlayLayer
+                if (shouldConfirmMovementCorrection(segment, selected)) {
+                    pendingMovementConflict = segment to selected
+                } else {
+                    lifeRepository.correctMovement(segment, selected)
+                    overlayState = overlayStateAfterMovementCorrected(overlayState)
+                    refresh()
+                }
+            },
+            onIgnoreMovement = { segment ->
+                lifeRepository.suppressMovement(segment)
+                overlayState = overlayStateAfterIgnoringMovement(overlayState, segment.id)
+                refresh()
+            },
+        )
+    }
+    pendingMovementConflict?.let { (segment, selected) ->
+        AlertDialog(
+            onDismissRequest = { pendingMovementConflict = null },
+            title = { Text("确认修改出行方式？") },
+            text = { Text("系统根据活动与位移推断为${movementModeLabel(segment.motionType)}。仍要改为${movementModeLabel(selected)}吗？") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingMovementConflict = null
+                        lifeRepository.correctMovement(segment, selected)
+                        overlayState = overlayStateAfterMovementCorrected(overlayState)
+                        refresh()
+                    },
+                    shape = PassportTokens.shapes.buttonShape,
+                ) { Text("仍要修改") }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingMovementConflict = null },
+                    shape = PassportTokens.shapes.buttonShape,
+                ) { Text("取消") }
+            },
+            shape = PassportTokens.shapes.cardShape,
+        )
     }
     pendingMapShare?.let { sharedText ->
         AlertDialog(
@@ -1314,8 +1430,8 @@ private fun PassportRootScaffold(
                             modifier = Modifier.weight(1f).fillMaxHeight(),
                             shape = designTokens.shapes.floatingNavigationShape,
                             color = primaryPageNavigationColor(),
-                            tonalElevation = 1.dp,
-                            shadowElevation = designTokens.components.floatingNavigationShadowElevation,
+                            tonalElevation = 0.dp,
+                            shadowElevation = 0.dp,
                             border = floatingControlBorder(),
                         ) {
                             BoxWithConstraints(
@@ -1977,9 +2093,8 @@ private fun TracksPage(
     topContentPadding: Dp,
     onEnablePassive: () -> Unit,
     onDismissSuggestion: () -> Unit,
-    editStay: (String) -> Unit,
-    correctMovement: (JourneySegment, MotionType) -> Unit,
-    ignoreMovement: (JourneySegment) -> Unit = {},
+    onOpenStayOverlay: (LifeTimelineEntry.Segment) -> Unit,
+    onOpenMovementOverlay: (List<JourneySegment>) -> Unit,
     edit: (TrackPoint) -> Unit,
     favorite: (TrackPoint, Int) -> Boolean,
     preparedTimeline: List<LifeTimelineDay>,
@@ -1989,8 +2104,6 @@ private fun TracksPage(
     val timeline = preparedTimeline
     val listState = rememberLazyListState()
     var focusedTrackCueId by remember { mutableStateOf<Long?>(null) }
-    var editingMovement by remember { mutableStateOf<JourneySegment?>(null) }
-    var pendingMovementConflict by remember { mutableStateOf<Pair<JourneySegment, MotionType>?>(null) }
     val leadingItems = (!settings.onboardingSeen).compareTo(false)
     val focusedItemIndex = remember(timeline, focusTrackId, leadingItems) {
         var index = leadingItems
@@ -2094,14 +2207,14 @@ private fun TracksPage(
                                     Card(
                                         shape = PassportTokens.shapes.cardShape,
                                         colors = CardDefaults.cardColors(containerColor = primaryPageCardColor()),
-                                        onClick = { editStay(entry.segment.id) },
+                                        onClick = { onOpenStayOverlay(entry) },
                                         modifier = Modifier.weight(1f).padding(vertical = PassportSpacing.xxs),
                                     ) { LifeSegmentContent(entry.segment, entry.stayEdit, entry.display) }
                                 } else {
                                     Column(Modifier.weight(1f).padding(vertical = PassportSpacing.xxs)) {
                                         JourneyMovementContent(
                                             display = entry.display ?: JourneyDisplayEvent(listOf(entry.segment)),
-                                            onSourceClick = { editingMovement = it },
+                                            onRunClick = onOpenMovementOverlay,
                                         )
                                     }
                                 }
@@ -2141,43 +2254,6 @@ private fun TracksPage(
                     }
                 }
             }
-    }
-    editingMovement?.let { segment ->
-        MovementModeEditorSheet(
-            segment = segment,
-            onDismiss = { editingMovement = null },
-            onIgnore = {
-                editingMovement = null
-                ignoreMovement(segment)
-            },
-            onSelected = { selected ->
-                editingMovement = null
-                if (selected != segment.motionType && segment.confidence >= 60 &&
-                    segment.inferenceSource == SegmentInferenceSource.ALGORITHM
-                ) {
-                    pendingMovementConflict = segment to selected
-                } else {
-                    correctMovement(segment, selected)
-                }
-            },
-        )
-    }
-    pendingMovementConflict?.let { (segment, selected) ->
-        AlertDialog(
-            onDismissRequest = { pendingMovementConflict = null },
-            title = { Text("确认修改出行方式？") },
-            text = { Text("系统根据活动与位移推断为${movementModeLabel(segment.motionType)}。仍要改为${movementModeLabel(selected)}吗？") },
-            confirmButton = {
-                TextButton(onClick = {
-                    pendingMovementConflict = null
-                    correctMovement(segment, selected)
-                }) { Text("仍要修改") }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingMovementConflict = null }) { Text("取消") }
-            },
-            shape = PassportTokens.shapes.cardShape,
-        )
     }
 }
 

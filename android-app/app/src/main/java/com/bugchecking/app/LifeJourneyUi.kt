@@ -18,20 +18,13 @@ import androidx.compose.material.icons.filled.Route
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.foundation.clickable
@@ -240,69 +233,6 @@ internal fun MovementJourneyLine(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-internal fun MovementModeEditorSheet(
-    segment: JourneySegment,
-    onDismiss: () -> Unit,
-    onSelected: (MotionType) -> Unit,
-    onIgnore: (() -> Unit)? = null,
-) {
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = MaterialTheme.colorScheme.surface) {
-        Column(
-            Modifier.fillMaxWidth().padding(
-                start = PassportTokens.content.cardHorizontalPadding,
-                end = PassportTokens.content.cardHorizontalPadding,
-                bottom = PassportSpacing.lg,
-            ),
-        ) {
-            Text("修改出行方式", style = MaterialTheme.typography.titleLarge)
-            Text(
-                "${formatLifeJourneyClockTime(segment.startUtcMillis)} · " +
-                    timelineMovementTimingText(segment),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = PassportSpacing.xxs, bottom = PassportSpacing.sm),
-            )
-            listOf(
-                MotionType.WALKING,
-                MotionType.RUNNING,
-                MotionType.BICYCLE,
-                MotionType.VEHICLE,
-                MotionType.UNKNOWN,
-            ).forEach { type ->
-                Row(
-                    Modifier.fillMaxWidth()
-                        .heightIn(min = PassportSpacing.minTouchTarget)
-                        .clickable { onSelected(type) },
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    RadioButton(selected = segment.motionType == type, onClick = null)
-                    Text(timelineModeLabel(type), style = MaterialTheme.typography.bodyLarge)
-                }
-            }
-            if (onIgnore != null) {
-                HorizontalDivider(
-                    modifier = Modifier.padding(vertical = PassportSpacing.sm),
-                    color = MaterialTheme.colorScheme.outlineVariant,
-                )
-                TextButton(
-                    onClick = onIgnore,
-                    shape = PassportTokens.shapes.buttonShape,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("忽略这段移动", color = MaterialTheme.colorScheme.error)
-                }
-                Text(
-                    "隐藏后，这段时间会自动并入相邻停留或行程，不会影响原始记录。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
     }
 }
 
@@ -555,32 +485,44 @@ internal fun timelineDisplayMovementText(display: JourneyDisplayEvent): String {
     }.joinToString(" · ")
 }
 
-@Composable
-internal fun JourneyMovementContent(display: JourneyDisplayEvent, onSourceClick: (JourneySegment) -> Unit) {
+internal fun movementDisplayRuns(display: JourneyDisplayEvent): List<List<JourneySegment>> {
     require(display.isMovement)
-    val modes = display.sources.map(JourneySegment::motionType).distinct()
-    if (modes.size == 1) {
-        val primary = display.sources.first()
+    val chronological = display.sources.sortedWith(
+        compareBy<JourneySegment> { it.startUtcMillis }.thenBy { it.endUtcMillis }.thenBy { it.id },
+    )
+    val modes = chronological.map(JourneySegment::motionType).distinct()
+    if (modes.size <= 1) return listOf(chronological)
+    val runs = mutableListOf<MutableList<JourneySegment>>()
+    chronological.forEach { source ->
+        if (runs.lastOrNull()?.lastOrNull()?.motionType == source.motionType) {
+            runs.last() += source
+        } else {
+            runs += mutableListOf(source)
+        }
+    }
+    return runs
+}
+
+@Composable
+internal fun JourneyMovementContent(
+    display: JourneyDisplayEvent,
+    onRunClick: (List<JourneySegment>) -> Unit,
+) {
+    require(display.isMovement)
+    val runs = movementDisplayRuns(display)
+    if (runs.size == 1) {
+        val run = runs.single()
         MovementJourneyLine(
-            segment = primary,
-            onClick = { onSourceClick(primary) },
+            segment = run.first(),
+            onClick = { onRunClick(run) },
             textOverride = timelineDisplayMovementText(display),
         )
     } else {
-        val runs = mutableListOf<MutableList<JourneySegment>>()
-        display.sources.forEach { source ->
-            if (runs.lastOrNull()?.lastOrNull()?.motionType == source.motionType) {
-                runs.last() += source
-            } else {
-                runs += mutableListOf(source)
-            }
-        }
         runs.asReversed().forEach { run ->
-            val primary = run.first()
             val runEvent = JourneyDisplayEvent(sources = run)
             MovementJourneyLine(
-                segment = primary,
-                onClick = { onSourceClick(primary) },
+                segment = run.first(),
+                onClick = { onRunClick(run) },
                 textOverride = timelineDisplayMovementText(runEvent),
             )
         }

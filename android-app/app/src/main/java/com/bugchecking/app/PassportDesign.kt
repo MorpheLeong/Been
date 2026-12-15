@@ -123,10 +123,23 @@ data class PassportShapeTokens(
         edgeInset = floatingEdgeInset,
         containerHeight = floatingNavigationHeight,
     )
+    val centeredOverlayCornerRadius: Dp = concentricCornerRadius(
+        screenCornerRadius = screenCornerRadius,
+        edgeInset = floatingEdgeInset,
+        containerHeight = 68.dp,
+        minimumRadius = 24.dp,
+    )
     val cardShape = RoundedCornerShape(cardCornerRadius)
     val fieldShape = RoundedCornerShape(fieldCornerRadius)
     val buttonShape = RoundedCornerShape(buttonCornerRadius)
     val floatingNavigationShape = RoundedCornerShape(floatingNavigationCornerRadius)
+    val centeredOverlayShape = RoundedCornerShape(centeredOverlayCornerRadius)
+    val bottomDrawerOverlayShape = RoundedCornerShape(
+        topStart = screenCornerRadius,
+        topEnd = screenCornerRadius,
+        bottomEnd = 0.dp,
+        bottomStart = 0.dp,
+    )
     val circular = CircleShape
     val full = RoundedCornerShape(percent = 50)
     val navigationSelectionShape = full

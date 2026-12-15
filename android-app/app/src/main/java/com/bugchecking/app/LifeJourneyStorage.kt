@@ -1367,10 +1367,14 @@ class LifeJourneyRepository(private val db: PassportDb) : TimelineRepository, Jo
                 if (previous?.leaseOwner != null && (previous.leaseExpiresUtcMillis ?: 0L) > nowUtcMillis) return@forEach
                 val checkpoint = detectorCheckpoint("derivation-input:${candidate.id}")
                 val manifest = inputManifest(candidate.id)
-                val rangeStart = manifest?.optLong("start") ?: (candidate.startUtcMillis - DerivationWindowPolicy.CONTEXT_MILLIS)
-                val rangeEnd = manifest?.optLong("end") ?: minOf(
-                    candidate.endUtcMillis + DerivationWindowPolicy.CONTEXT_MILLIS,
-                    historicalCutoffs[candidate.resultId] ?: Long.MAX_VALUE)
+                val rangeStart = manifest?.takeIf { it.has("start") }?.optLong("start")
+                    ?: (candidate.startUtcMillis - DerivationWindowPolicy.CONTEXT_MILLIS)
+                val rangeEnd = effectiveEvidenceInvalidationRangeEnd(
+                    candidate = candidate,
+                    manifestEndUtcMillis = manifest?.takeIf { it.has("end") }?.optLong("end"),
+                    historicalCutoffUtcMillis = historicalCutoffs[candidate.resultId],
+                    nowUtcMillis = nowUtcMillis,
+                )
                 val locationMark = checkpoint?.lastLocationId ?: cursor.locationId
                 val activityMark = checkpoint?.lastActivityId ?: cursor.activityId
                 val eventMark = manifest?.optLong("event") ?: cursor.eventId

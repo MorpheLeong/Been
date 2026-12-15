@@ -202,4 +202,131 @@ class IncrementalDerivationTest {
         assertEquals("worker-a", evaluation.item.leaseOwner)
         assertEquals(601_000L, evaluation.item.leaseExpiresUtcMillis)
     }
+
+    @Test fun clampedManifestEndDoesNotFreezeFutureContextEvidence() {
+        val minute = 60_000L
+        val item = JourneyDerivationItem(
+            id = "movement:stay-a:stay-b",
+            kind = DerivationItemKind.MOVEMENT,
+            state = DerivationItemState.PROVISIONAL,
+            startUtcMillis = 80 * minute,
+            endUtcMillis = 100 * minute,
+            resultId = "movement:stay-a:stay-b",
+            updatedAtUtcMillis = 101 * minute,
+        )
+
+        // Previously clamped at now = 101m; at 105m new evidence in 101..105m must be admitted.
+        assertEquals(
+            105 * minute,
+            effectiveEvidenceInvalidationRangeEnd(item, manifestEndUtcMillis = 101 * minute, historicalCutoffUtcMillis = null, nowUtcMillis = 105 * minute),
+        )
+        // Once wall clock passes end + CONTEXT_MILLIS (120m), window caps cleanly at 120m.
+        assertEquals(
+            120 * minute,
+            effectiveEvidenceInvalidationRangeEnd(item, manifestEndUtcMillis = 101 * minute, historicalCutoffUtcMillis = null, nowUtcMillis = 200 * minute),
+        )
+        // Historical cutoff is strictly respected.
+        assertEquals(
+            110 * minute,
+            effectiveEvidenceInvalidationRangeEnd(item, manifestEndUtcMillis = 101 * minute, historicalCutoffUtcMillis = 110 * minute, nowUtcMillis = 200 * minute),
+        )
+        // Existing wider manifest end is never shrunk.
+        assertEquals(
+            130 * minute,
+            effectiveEvidenceInvalidationRangeEnd(item, manifestEndUtcMillis = 130 * minute, historicalCutoffUtcMillis = null, nowUtcMillis = 200 * minute),
+        )
+    }
+
+    @Test fun clipMovementClearsOngoingWhenRightBoundaryIsClipped() {
+        val minute = 60_000L
+        val ongoing = JourneySegment(
+            id = "m-live",
+            startUtcMillis = 10 * minute,
+            endUtcMillis = 20 * minute,
+            kind = SegmentKind.MOVEMENT,
+            motionType = MotionType.VEHICLE,
+            confidence = 88,
+            distanceMeters = 1_500.0,
+            algorithmVersion = JOURNEY_ALGORITHM_VERSION,
+            isOngoing = true,
+        )
+
+        val rightClipped = clipMovement(ongoing, 10 * minute, 16 * minute)
+        assertFalse(rightClipped.isOngoing)
+
+        val leftClipped = clipMovement(ongoing, 12 * minute, 20 * minute)
+        assertTrue(leftClipped.isOngoing)
+    }
+
+    @Test fun reconcileMovementProposalsClearsStaleOngoingWhenFollowedByLaterMovementOrStay() {
+        val minute = 60_000L
+        val first = JourneySegment(
+            id = "item1:m1",
+            startUtcMillis = 10 * minute,
+            endUtcMillis = 14 * minute,
+            kind = SegmentKind.MOVEMENT,
+            motionType = MotionType.VEHICLE,
+            confidence = 83,
+            distanceMeters = 1_558.0,
+            algorithmVersion = JOURNEY_ALGORITHM_VERSION,
+            isOngoing = true,
+            derivationItemId = "item1",
+        )
+        val second = JourneySegment(
+            id = "item2:m2",
+            startUtcMillis = 15 * minute,
+            endUtcMillis = 16 * minute,
+            kind = SegmentKind.MOVEMENT,
+            motionType = MotionType.VEHICLE,
+            confidence = 85,
+            distanceMeters = 215.0,
+            algorithmVersion = JOURNEY_ALGORITHM_VERSION,
+            isOngoing = false,
+            derivationItemId = "item2",
+        )
+
+        val withLaterMovement = reconcileMovementProposals(listOf(first, second), protected = listOf(0L to 10 * minute))
+        assertEquals(2, withLaterMovement.size)
+        assertFalse(withLaterMovement[0].isOngoing)
+        assertFalse(withLaterMovement[1].isOngoing)
+
+        val withLaterStay = reconcileMovementProposals(listOf(first), protected = listOf(0L to 10 * minute, 20 * minute to 40 * minute))
+        assertEquals(1, withLaterStay.size)
+        assertFalse(withLaterStay.single().isOngoing)
+
+        val genuinelyOngoing = reconcileMovementProposals(listOf(first), protected = listOf(0L to 10 * minute))
+        assertEquals(1, genuinelyOngoing.size)
+        assertTrue(genuinelyOngoing.single().isOngoing)
+    }
+
+    @Test fun clippedAdjacentVehicleLegsMergeContinuouslyOnceReplayedAndReconciled() {
+        val minute = 60_000L
+        val base = 1_797_331_200_000L // 2026-12-15 18:40 UTC+8 aligned
+        val continuous = JourneySegment(
+            id = "movement-21778-vehicle",
+            startUtcMillis = base + 17 * minute,
+            endUtcMillis = base + 23 * minute,
+            kind = SegmentKind.MOVEMENT,
+            motionType = MotionType.VEHICLE,
+            confidence = 85,
+            distanceMeters = 1_773.0,
+            algorithmVersion = JOURNEY_ALGORITHM_VERSION,
+            isOngoing = true,
+        )
+        val item1Proposal = clipMovement(continuous, base + 17 * minute, base + 22 * minute).copy(id = "item1:v")
+        val item2Proposal = clipMovement(continuous, base + 22 * minute, base + 23 * minute).copy(id = "item2:v")
+        assertFalse(item1Proposal.isOngoing)
+
+        val published = reconcileMovementProposals(
+            proposals = listOf(item1Proposal, item2Proposal),
+            protected = listOf(base + 36 * minute to base + 74 * minute),
+        )
+        assertEquals(2, published.size)
+        assertTrue(published.none(JourneySegment::isOngoing))
+
+        val display = composeJourneyDisplay(published, emptyMap(), zone = java.time.ZoneId.of("Asia/Shanghai"))
+        assertEquals(1, display.size)
+        assertEquals(2, display.single().sources.size)
+        assertFalse(display.single().sources.any(JourneySegment::isOngoing))
+    }
 }
