@@ -479,7 +479,8 @@ private fun NavGraphBuilder.detailComposable(
 internal fun shouldConfirmMovementCorrection(
     segment: JourneySegment,
     selected: MotionType,
-): Boolean = segment.motionType != MotionType.UNKNOWN &&
+): Boolean = !segment.isManualGapFill() &&
+    segment.motionType != MotionType.UNKNOWN &&
     selected != segment.motionType &&
     segment.confidence >= 60 &&
     segment.inferenceSource == SegmentInferenceSource.ALGORITHM
@@ -510,6 +511,7 @@ private fun PassportApp(
     var deviceStatusInitialized by remember { mutableStateOf(false) }
     var overlayState by remember { mutableStateOf<TimelineCardOverlayState?>(null) }
     var pendingMovementConflict by remember { mutableStateOf<Pair<JourneySegment, MotionType>?>(null) }
+    var pendingManualStayPrefill by remember { mutableStateOf<Pair<Long, Long>?>(null) }
     val navController = rememberNavController()
     val appScope = rememberCoroutineScope()
     val lifeRepository = remember(db) { LifeJourneyRepository(db) }
@@ -550,8 +552,10 @@ private fun PassportApp(
     val lifeSettings = loaded.settings
     val lifeRuntimeState = loaded.runtime
     val lifeSegments = loaded.segments
+    val overlaySegments = loaded.overlaySegments
     val stayRegions = loaded.regions
     val stayUserEdits = loaded.edits
+    val overlayStayEdits = loaded.overlayEdits
     val refresh: () -> Unit = { revision++; homeLoader.request() }
     if (home.failed) {
         androidx.compose.ui.window.Popup(alignment = Alignment.TopCenter) {
@@ -683,8 +687,8 @@ private fun PassportApp(
             overlayState = null
         }
     }
-    LaunchedEffect(overlayState, lifeSegments, stayUserEdits) {
-        val reconciled = reconcileOverlayState(overlayState, lifeSegments, stayUserEdits)
+    LaunchedEffect(overlayState, overlaySegments, overlayStayEdits, loaded.timeline) {
+        val reconciled = reconcileOverlayState(overlayState, overlaySegments, overlayStayEdits, loaded.timeline)
         if (reconciled != overlayState) {
             overlayState = reconciled
         }
@@ -770,7 +774,7 @@ private fun PassportApp(
                         { navController.navigate(Routes.TrackFavorites) }
                     } else null,
                     onAdd = when (settledTab) {
-                        Tab.Tracks -> { { navController.navigate(Routes.TrackCreate) } }
+                        Tab.Tracks -> { { pendingManualStayPrefill = null; navController.navigate(Routes.TrackCreate) } }
                         Tab.Checklist -> { { navController.navigate(Routes.ChecklistImport) } }
                         Tab.Qr -> { { navController.navigate("${Routes.QrEdit}/new") } }
                         Tab.Me -> null
@@ -811,6 +815,9 @@ private fun PassportApp(
                                 onOpenMovementOverlay = { segments ->
                                     overlayState = createMovementOverlayState(segments)
                                 },
+                                onOpenSignalGapOverlay = { gap ->
+                                    overlayState = TimelineCardOverlayState.SignalGap(gap.startUtcMillis, gap.endUtcMillis)
+                                },
                                 edit = { navController.navigate("${Routes.TrackEdit}/${it.id}") },
                                 favorite = { track, tier ->
                                     runCatching { db.setTrackFavoriteTier(track.id, tier) }
@@ -846,7 +853,7 @@ private fun PassportApp(
                     onOpenProfile = ::openProfile,
                     onOpenMap = { navController.navigate(Routes.TrackMap) },
                     onOpenFavorites = { navController.navigate(Routes.TrackFavorites) },
-                    onAdd = { navController.navigate(Routes.TrackCreate) },
+                    onAdd = { pendingManualStayPrefill = null; navController.navigate(Routes.TrackCreate) },
                     addContentDescription = "记录轨迹",
                 ) { topContentPadding ->
                     TracksPage(
@@ -864,6 +871,9 @@ private fun PassportApp(
                         },
                         onOpenMovementOverlay = { segments ->
                             overlayState = createMovementOverlayState(segments)
+                        },
+                        onOpenSignalGapOverlay = { gap ->
+                            overlayState = TimelineCardOverlayState.SignalGap(gap.startUtcMillis, gap.endUtcMillis)
                         },
                         edit = { navController.navigate("${Routes.TrackEdit}/${it.id}") },
                         favorite = { track, tier ->
@@ -1056,9 +1066,12 @@ private fun PassportApp(
         ) {
             ManualTrackEditorScreen(
                 track = null,
-                onBack = { navController.popBackStack() },
+                initialTimeUtcMillis = pendingManualStayPrefill?.first,
+                initialStayDurationSeconds = pendingManualStayPrefill?.second,
+                onBack = { pendingManualStayPrefill = null; navController.popBackStack() },
                 onSave = { draft ->
                     db.addManualTrack(draft)
+                    pendingManualStayPrefill = null
                     refresh()
                     navController.popBackStack()
                 },
@@ -1237,19 +1250,30 @@ private fun PassportApp(
         }
         TimelineCardOverlayLayer(
             overlayState = overlayState,
-            segments = lifeSegments,
+            segments = overlaySegments,
             stayRegions = stayRegions,
-            stayUserEdits = stayUserEdits,
+            stayUserEdits = overlayStayEdits,
             onDismiss = { overlayState = null },
             onEditStay = { stayId ->
                 overlayState = null
-                navController.navigate("${Routes.StayEdit}/$stayId") {
-                    launchSingleTop = true
+                val manualTrackId = manualStayTrackId(stayId)
+                if (manualTrackId != null) {
+                    navController.navigate("${Routes.TrackEdit}/$manualTrackId") {
+                        launchSingleTop = true
+                    }
+                } else {
+                    navController.navigate("${Routes.StayEdit}/$stayId") {
+                        launchSingleTop = true
+                    }
                 }
             },
             onSelectMovementMode = { segment, selected ->
                 if (selected == segment.motionType) return@TimelineCardOverlayLayer
-                if (shouldConfirmMovementCorrection(segment, selected)) {
+                if (segment.isManualGapFill()) {
+                    lifeRepository.updateGapFillMode(segment.gapFillCorrectionId(), selected)
+                    overlayState = overlayStateAfterMovementCorrected(overlayState)
+                    refresh()
+                } else if (shouldConfirmMovementCorrection(segment, selected)) {
                     pendingMovementConflict = segment to selected
                 } else {
                     lifeRepository.correctMovement(segment, selected)
@@ -1258,9 +1282,26 @@ private fun PassportApp(
                 }
             },
             onIgnoreMovement = { segment ->
-                lifeRepository.suppressMovement(segment)
+                if (segment.isManualGapFill()) {
+                    lifeRepository.deleteGapFill(segment.gapFillCorrectionId())
+                } else {
+                    lifeRepository.suppressMovement(segment)
+                }
                 overlayState = overlayStateAfterIgnoringMovement(overlayState, segment.id)
                 refresh()
+            },
+            onFillSignalGap = { startUtc, endUtc, mode ->
+                lifeRepository.saveGapFill(startUtc, endUtc, mode)
+                overlayState = null
+                refresh()
+            },
+            onFillSignalGapAsStay = { startUtc, endUtc ->
+                overlayState = null
+                val durationSec = ((endUtc - startUtc) / 1000L).coerceAtLeast(60L)
+                pendingManualStayPrefill = startUtc to durationSec
+                navController.navigate(Routes.TrackCreate) {
+                    launchSingleTop = true
+                }
             },
         )
     }
@@ -2095,6 +2136,7 @@ private fun TracksPage(
     onDismissSuggestion: () -> Unit,
     onOpenStayOverlay: (LifeTimelineEntry.Segment) -> Unit,
     onOpenMovementOverlay: (List<JourneySegment>) -> Unit,
+    onOpenSignalGapOverlay: (LifeTimelineEntry.SignalGap) -> Unit,
     edit: (TrackPoint) -> Unit,
     favorite: (TrackPoint, Int) -> Boolean,
     preparedTimeline: List<LifeTimelineDay>,
@@ -2111,7 +2153,10 @@ private fun TracksPage(
         timeline.forEach { day ->
             index++
             day.entries.forEach { entry ->
-                if ((entry as? LifeTimelineEntry.CheckIn)?.track?.id == focusTrackId) result = index
+                val matchesCheckIn = (entry as? LifeTimelineEntry.CheckIn)?.track?.id == focusTrackId
+                val matchesFusedStay = entry is LifeTimelineEntry.Segment &&
+                    entry.display?.sources?.any { it.manualStayTrackId() == focusTrackId } == true
+                if (matchesCheckIn || matchesFusedStay) result = index
                 index += 1
             }
         }
@@ -2175,34 +2220,24 @@ private fun TracksPage(
                 itemsIndexed(day.entries, key = { _, entry -> entry.stableKey }) { index, entry ->
                     Column(Modifier.fillMaxWidth()) {
                         Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
-                            val isMovement = entry is LifeTimelineEntry.Segment && entry.segment.kind == SegmentKind.MOVEMENT
-                            Box(Modifier.width(36.dp).fillMaxHeight()) {
-                                if (isMovement) {
-                                    Box(
-                                        Modifier.align(Alignment.Center)
-                                            .width(2.dp)
-                                            .fillMaxHeight()
-                                            .background(MaterialTheme.colorScheme.outlineVariant),
-                                    )
-                                } else {
-                                    if (index > 0) Box(
-                                        Modifier.align(Alignment.TopCenter)
-                                            .width(2.dp).fillMaxHeight(0.5f)
-                                            .background(MaterialTheme.colorScheme.outlineVariant),
-                                    )
-                                    if (index < day.entries.lastIndex) Box(
-                                        Modifier.align(Alignment.BottomCenter)
-                                            .width(2.dp).fillMaxHeight(0.5f)
-                                            .background(MaterialTheme.colorScheme.outlineVariant),
-                                    )
-                                    Surface(
-                                        modifier = Modifier.align(Alignment.Center).size(12.dp),
-                                        shape = PassportTokens.shapes.full,
-                                        color = MaterialTheme.colorScheme.tertiary,
-                                    ) {}
-                                }
+                            val railKind = when {
+                                entry is LifeTimelineEntry.SignalGap -> TimelineRailKind.SIGNAL_GAP
+                                entry is LifeTimelineEntry.Segment && entry.segment.kind == SegmentKind.MOVEMENT -> TimelineRailKind.MOVEMENT
+                                else -> TimelineRailKind.NODE
                             }
+                            TimelineRail(
+                                kind = railKind,
+                                hasAbove = index > 0,
+                                hasBelow = index < day.entries.lastIndex,
+                            )
                             when (entry) {
+                                is LifeTimelineEntry.SignalGap -> {
+                                    SignalGapTimelineRow(
+                                        gap = entry,
+                                        onClick = { onOpenSignalGapOverlay(entry) },
+                                        modifier = Modifier.weight(1f).padding(vertical = PassportSpacing.xxs),
+                                    )
+                                }
                                 is LifeTimelineEntry.Segment -> if (entry.segment.kind == SegmentKind.STAY) {
                                     Card(
                                         shape = PassportTokens.shapes.cardShape,
@@ -3443,12 +3478,18 @@ private fun ManualTrackEditorScreen(
     deleteDialogTitle: String = "删除这条轨迹？",
     deleteDialogDescription: String = "删除后，这条轨迹的名称、时间和位置记录都会从手机中移除，且无法恢复。",
     deleteContentDescription: String = "删除这条轨迹",
+    initialTimeUtcMillis: Long? = null,
+    initialStayDurationSeconds: Long? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var name by rememberSaveable(track?.id) { mutableStateOf(track?.name.orEmpty()) }
-    var timestamp by rememberSaveable(track?.id) { mutableStateOf(track?.time ?: System.currentTimeMillis()) }
-    var stayDurationSeconds by rememberSaveable(track?.id) { mutableStateOf(track?.stayDurationSeconds) }
+    var timestamp by rememberSaveable(track?.id, initialTimeUtcMillis) {
+        mutableStateOf(track?.time ?: initialTimeUtcMillis ?: System.currentTimeMillis())
+    }
+    var stayDurationSeconds by rememberSaveable(track?.id, initialStayDurationSeconds) {
+        mutableStateOf(track?.stayDurationSeconds ?: initialStayDurationSeconds)
+    }
     var latitude by rememberSaveable(track?.id) { mutableStateOf(track?.lat?.let(::formatCoordinate).orEmpty()) }
     var longitude by rememberSaveable(track?.id) { mutableStateOf(track?.lon?.let(::formatCoordinate).orEmpty()) }
     var accuracy by rememberSaveable(track?.id) { mutableStateOf(track?.accuracy ?: 0f) }

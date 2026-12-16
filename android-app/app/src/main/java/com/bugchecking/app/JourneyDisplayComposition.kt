@@ -10,6 +10,25 @@ private const val MAX_SAME_MODE_MOVEMENT_GAP_MILLIS = 60_000L
 private const val MAX_STAY_DRIFT_METERS = 150.0
 private const val MAX_SAME_NAME_PLACE_METERS = 300.0
 
+internal const val MANUAL_STAY_SEGMENT_PREFIX = "manual-stay:"
+
+internal fun manualStaySegmentId(trackId: Long): String = "${MANUAL_STAY_SEGMENT_PREFIX}${trackId}"
+
+internal fun manualStayTrackId(segmentId: String): Long? =
+    segmentId.takeIf { it.startsWith(MANUAL_STAY_SEGMENT_PREFIX) }
+        ?.removePrefix(MANUAL_STAY_SEGMENT_PREFIX)
+        ?.toLongOrNull()
+
+internal fun JourneySegment.isManualStaySegment(): Boolean = id.startsWith(MANUAL_STAY_SEGMENT_PREFIX)
+
+internal fun JourneySegment.manualStayTrackId(): Long? = manualStayTrackId(id)
+
+internal data class FusedManualStayBundle(
+    val segments: List<JourneySegment> = emptyList(),
+    val edits: Map<String, StayUserEdit> = emptyMap(),
+    val fusedTrackIds: Set<Long> = emptySet(),
+)
+
 /** Presentation only. Sources are the original immutable formal objects, never extended copies. */
 internal data class JourneyDisplayEvent(
     val sources: List<JourneySegment>,
@@ -120,7 +139,16 @@ internal fun stayMatchesConfirmedCheckIn(
     regions: Map<String, StayRegion> = emptyMap(),
 ): Boolean {
     if (!stayEvent.isStay) return false
-    if (track.time !in (stayEvent.startUtcMillis - MAX_IGNORE_ABSORB_GAP_MILLIS)..(stayEvent.endUtcMillis + MAX_IGNORE_ABSORB_GAP_MILLIS)) {
+    val durationMillis = track.stayDurationSeconds?.takeIf { it > 0L }?.times(1000L)
+    if (durationMillis != null) {
+        // A duration-backed manual stay only deduplicates against an auto stay when their
+        // intervals genuinely overlap; abutting stays (e.g. 00:43-00:51 + 00:51-02:02) must
+        // never be swallowed into the earlier stay and lose their manual duration.
+        val trackEnd = track.time + durationMillis
+        val overlapStart = maxOf(stayEvent.startUtcMillis, track.time)
+        val overlapEnd = minOf(stayEvent.endUtcMillis, trackEnd)
+        if (overlapEnd <= overlapStart) return false
+    } else if (track.time !in (stayEvent.startUtcMillis - MAX_IGNORE_ABSORB_GAP_MILLIS)..(stayEvent.endUtcMillis + MAX_IGNORE_ABSORB_GAP_MILLIS)) {
         return false
     }
     val stayId = eventPlaceIdentity(stayEvent, edits, regions)
@@ -137,6 +165,115 @@ internal fun stayMatchesConfirmedCheckIn(
         approxDistanceMeters(stayId.lat!!, stayId.lon!!, track.lat, track.lon) > MAX_SAME_NAME_PLACE_METERS
     ) return false
     return true
+}
+
+private fun trackPlaceIdentity(track: TrackPoint): DisplayPlaceIdentity {
+    val rawName = track.name.trim().takeIf { it.isNotBlank() && it != "停留" }
+    val hasCoords = track.lat != 0.0 || track.lon != 0.0
+    return DisplayPlaceIdentity(
+        placeId = track.placeId?.trim()?.takeIf(String::isNotBlank),
+        canonicalUrl = track.canonicalUrl?.trim()?.takeIf(String::isNotBlank),
+        normalizedName = normalizePlaceName(rawName),
+        rawName = rawName,
+        lat = if (hasCoords) track.lat else null,
+        lon = if (hasCoords) track.lon else null,
+    )
+}
+
+/**
+ * Presentation-only fusion for duration-backed manual stays that sit adjacent (<= 10 min gap)
+ * or overlapping with a same-day, same-confirmed-place auto stay. They become transient display
+ * stay segments so `composeJourneyDisplay` merges them seamlessly into a single flat stay card
+ * while preserving each page's independent edit target (auto -> StayEdit, manual -> TrackEdit).
+ */
+internal fun materializeFusedManualStays(
+    segments: List<JourneySegment>,
+    edits: Map<String, StayUserEdit>,
+    tracks: List<TrackPoint>,
+    zone: ZoneId = ZoneId.systemDefault(),
+    regions: Map<String, StayRegion> = emptyMap(),
+): FusedManualStayBundle {
+    if (segments.isEmpty() || tracks.isEmpty()) return FusedManualStayBundle()
+    val candidateTracks = tracks.filter {
+        it.entrySource == TrackEntrySource.MANUAL && (it.stayDurationSeconds ?: 0L) > 0L
+    }
+    if (candidateTracks.isEmpty()) return FusedManualStayBundle()
+
+    val nonDurationCheckInTimes = tracks.filterNot { it in candidateTracks }.map(TrackPoint::time)
+    val baseStaysByDay = composeJourneyDisplay(segments, edits, nonDurationCheckInTimes, zone, regions)
+        .filter { it.isStay }
+        .groupBy { Instant.ofEpochMilli(it.startUtcMillis).atZone(zone).toLocalDate() }
+    if (baseStaysByDay.isEmpty()) return FusedManualStayBundle()
+
+    val fusedSegments = mutableListOf<JourneySegment>()
+    val fusedEdits = mutableMapOf<String, StayUserEdit>()
+    val fusedTrackIds = mutableSetOf<Long>()
+
+    for (track in candidateTracks) {
+        val day = Instant.ofEpochMilli(track.time).atZone(zone).toLocalDate()
+        val dayStays = baseStaysByDay[day].orEmpty()
+        if (dayStays.isEmpty()) continue
+        val trackIdentity = trackPlaceIdentity(track)
+        if (!trackIdentity.hasExplicitPlace) continue
+
+        val dayEndUtc = day.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+        val rawEnd = track.time + track.stayDurationSeconds!! * 1000L
+        val trackEnd = minOf(dayEndUtc, rawEnd).coerceAtLeast(track.time)
+        val matchesAdjacentOrOverlappingStay = dayStays.any { stayEvent ->
+            val stayIdentity = eventPlaceIdentity(stayEvent, edits, regions)
+            if (!stayIdentity.hasExplicitPlace) return@any false
+            if (identitiesConflict(stayIdentity, trackIdentity)) return@any false
+            val withinMergeWindow = track.time <= stayEvent.endUtcMillis + MAX_STAY_MERGE_GAP_MILLIS &&
+                stayEvent.startUtcMillis <= trackEnd + MAX_STAY_MERGE_GAP_MILLIS
+            val mergeStart = minOf(stayEvent.startUtcMillis, track.time)
+            val mergeEnd = maxOf(stayEvent.endUtcMillis, trackEnd)
+            val blockedByCheckIn = nonDurationCheckInTimes.any { it in mergeStart..mergeEnd }
+            withinMergeWindow && !blockedByCheckIn
+        }
+        if (!matchesAdjacentOrOverlappingStay) continue
+
+        val segId = manualStaySegmentId(track.id)
+        fusedTrackIds += track.id
+        fusedSegments += JourneySegment(
+            id = segId,
+            startUtcMillis = track.time,
+            endUtcMillis = trackEnd,
+            kind = SegmentKind.STAY,
+            motionType = MotionType.STILL,
+            confidence = 100,
+            distanceMeters = 0.0,
+            algorithmVersion = JOURNEY_ALGORITHM_VERSION,
+            inferenceSource = SegmentInferenceSource.USER_CORRECTION,
+            simplifiedRoute = if (track.lat != 0.0 || track.lon != 0.0) {
+                listOf(GeoPoint(track.lat, track.lon))
+            } else emptyList(),
+            isOngoing = false,
+            localDate = day,
+            zoneId = zone.id,
+        )
+        fusedEdits[segId] = StayUserEdit(
+            segmentId = segId,
+            name = track.name,
+            arrivalUtcMillis = track.time,
+            latitude = track.lat,
+            longitude = track.lon,
+            accuracyMeters = track.accuracy,
+            provider = track.provider,
+            address = track.address,
+            placeId = track.placeId,
+            originalUrl = track.originalUrl,
+            canonicalUrl = track.canonicalUrl,
+            resolutionState = track.resolutionState,
+            stayDurationSeconds = track.stayDurationSeconds,
+            suppressed = false,
+        )
+    }
+
+    return FusedManualStayBundle(
+        segments = fusedSegments.sortedWith(compareBy<JourneySegment> { it.startUtcMillis }.thenBy { it.endUtcMillis }.thenBy { it.id }),
+        edits = fusedEdits,
+        fusedTrackIds = fusedTrackIds,
+    )
 }
 
 /** Presentation-only timeline organizer: merges drifted stay fragments and folds ignored items into context. */
@@ -247,7 +384,7 @@ internal fun composeJourneyDisplay(
                 (next.startUtcMillis - previous.endUtcMillis) in 0L..MAX_SAME_MODE_MOVEMENT_GAP_MILLIS &&
                 !blocked(previous.startUtcMillis, next.endUtcMillis)
             val canMergeStays = previous != null && previous.isStay && next.isStay &&
-                (next.startUtcMillis - previous.endUtcMillis) in 0L..MAX_STAY_MERGE_GAP_MILLIS &&
+                next.startUtcMillis - previous.endUtcMillis <= MAX_STAY_MERGE_GAP_MILLIS &&
                 !blocked(previous.startUtcMillis, next.endUtcMillis) &&
                 !identitiesConflict(
                     eventPlaceIdentity(previous, edits, regions),

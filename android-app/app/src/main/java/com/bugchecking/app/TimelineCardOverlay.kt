@@ -99,6 +99,12 @@ internal sealed interface TimelineCardOverlayState {
 
     data class Stay(override val segmentIds: List<String>) : TimelineCardOverlayState
     data class Movement(override val segmentIds: List<String>) : TimelineCardOverlayState
+    data class SignalGap(
+        val startUtcMillis: Long,
+        val endUtcMillis: Long,
+    ) : TimelineCardOverlayState {
+        override val segmentIds: List<String> = emptyList()
+    }
 }
 
 internal data class ResolvedStayOverlayPage(
@@ -170,6 +176,7 @@ internal fun reconcileOverlayState(
     current: TimelineCardOverlayState?,
     segments: List<JourneySegment>,
     edits: Map<String, StayUserEdit>,
+    timeline: List<LifeTimelineDay>? = null,
 ): TimelineCardOverlayState? {
     if (current == null) return null
     return when (current) {
@@ -190,6 +197,17 @@ internal fun reconcileOverlayState(
                 surviving == current.segmentIds -> current
                 else -> TimelineCardOverlayState.Movement(surviving)
             }
+        }
+        is TimelineCardOverlayState.SignalGap -> {
+            if (timeline == null) return current
+            val exists = timeline.any { day ->
+                day.entries.any { entry ->
+                    entry is LifeTimelineEntry.SignalGap &&
+                        entry.startUtcMillis == current.startUtcMillis &&
+                        entry.endUtcMillis == current.endUtcMillis
+                }
+            }
+            if (exists) current else null
         }
     }
 }
@@ -306,6 +324,10 @@ internal fun formatMovementOverlayTimeRange(
 }
 
 internal fun formatMovementOverlayMeta(segment: JourneySegment): String {
+    if (segment.isManualGapFill()) {
+        val elapsed = (segment.endUtcMillis - segment.startUtcMillis).coerceAtLeast(0L)
+        return "约${formatFriendlyDuration(elapsed)} · 手动补录"
+    }
     val timingText = if (segment.isOngoing) "移动中" else timelineMovementTimingText(segment)
     val distance = maxOf(segment.distanceMeters, segment.minimumDistanceMeters)
     val distanceText = when {
@@ -315,6 +337,17 @@ internal fun formatMovementOverlayMeta(segment: JourneySegment): String {
     }
     return listOfNotNull(timingText, distanceText).joinToString(" · ")
 }
+
+internal fun formatSignalGapOverlayTimeRange(
+    startUtcMillis: Long,
+    endUtcMillis: Long,
+    zoneId: ZoneId = ZoneId.systemDefault(),
+): String = "${formatLifeJourneyClockTime(startUtcMillis, zoneId)} – ${formatLifeJourneyClockTime(endUtcMillis, zoneId)}"
+
+internal fun formatSignalGapOverlayMeta(
+    startUtcMillis: Long,
+    endUtcMillis: Long,
+): String = "未记录 · ${formatFriendlyDuration((endUtcMillis - startUtcMillis).coerceAtLeast(0L))}"
 
 internal fun timelineOverlayScrimAlpha(apiLevel: Int): Float =
     if (apiLevel >= Build.VERSION_CODES.S) 0.36f else 0.56f
@@ -339,6 +372,8 @@ internal fun TimelineCardOverlayLayer(
     onEditStay: (String) -> Unit,
     onSelectMovementMode: (JourneySegment, MotionType) -> Unit,
     onIgnoreMovement: (JourneySegment) -> Unit,
+    onFillSignalGap: (Long, Long, MotionType) -> Unit = { _, _, _ -> },
+    onFillSignalGapAsStay: (Long, Long) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
 ) {
     val visible = overlayState != null
@@ -364,14 +399,18 @@ internal fun TimelineCardOverlayLayer(
             resolveMovementOverlayPages(it.segmentIds, segments, stayUserEdits)
         }.orEmpty()
     }
+    val liveSignalGap = overlayState as? TimelineCardOverlayState.SignalGap
 
     var cachedStayPages by remember { mutableStateOf<List<ResolvedStayOverlayPage>>(emptyList()) }
     var cachedMovementPages by remember { mutableStateOf<List<JourneySegment>>(emptyList()) }
+    var cachedSignalGap by remember { mutableStateOf<TimelineCardOverlayState.SignalGap?>(null) }
     if (liveStayPages.isNotEmpty()) cachedStayPages = liveStayPages
     if (liveMovementPages.isNotEmpty()) cachedMovementPages = liveMovementPages
+    if (liveSignalGap != null) cachedSignalGap = liveSignalGap
 
     val displayStayPages = liveStayPages.ifEmpty { cachedStayPages }
     val displayMovementPages = liveMovementPages.ifEmpty { cachedMovementPages }
+    val displaySignalGap = liveSignalGap ?: cachedSignalGap
 
     val scrimAlpha = timelineOverlayScrimAlpha(Build.VERSION.SDK_INT)
 
@@ -468,6 +507,35 @@ internal fun TimelineCardOverlayLayer(
                     },
                     onIgnore = { segment ->
                         if (visible) onIgnoreMovement(segment)
+                    },
+                )
+            }
+        }
+
+        AnimatedVisibility(
+            visible = visible && overlayState is TimelineCardOverlayState.SignalGap,
+            enter = fadeIn(tween(durationMillis = 200, easing = OverlayEnterEasing)) +
+                slideInVertically(
+                    initialOffsetY = { it / 3 },
+                    animationSpec = tween(durationMillis = 240, easing = OverlayEnterEasing),
+                ),
+            exit = fadeOut(tween(durationMillis = 160, easing = OverlayExitEasing)) +
+                slideOutVertically(
+                    targetOffsetY = { it / 3 },
+                    animationSpec = tween(durationMillis = 180, easing = OverlayExitEasing),
+                ),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            val gap = displaySignalGap
+            if (renderedOverlay is TimelineCardOverlayState.SignalGap && gap != null) {
+                SignalGapOverlayContent(
+                    startUtcMillis = gap.startUtcMillis,
+                    endUtcMillis = gap.endUtcMillis,
+                    onSelectMode = { mode ->
+                        if (visible) onFillSignalGap(gap.startUtcMillis, gap.endUtcMillis, mode)
+                    },
+                    onFillAsStay = {
+                        if (visible) onFillSignalGapAsStay(gap.startUtcMillis, gap.endUtcMillis)
                     },
                 )
             }
@@ -630,6 +698,12 @@ internal fun StayCardOverlayContent(
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             )
                                         }
+                                    } else if (page.segment.isManualStaySegment()) {
+                                        Text(
+                                            text = "手动补录",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
                                     }
                                 }
 
@@ -829,8 +903,10 @@ internal fun MovementCardOverlayContent(
                     modifier = Modifier.fillMaxWidth(),
                 ) { index ->
                     val segment = pages.getOrNull(index) ?: return@HorizontalPager
+                    val isGapFill = segment.isManualGapFill()
                     val timeRange = formatMovementOverlayTimeRange(segment)
                     val metaText = formatMovementOverlayMeta(segment)
+                    val modeOptions = if (isGapFill) ManualGapFillModeOptions else MovementOverlayModeOptions
 
                     Column(
                         modifier = Modifier
@@ -858,68 +934,12 @@ internal fun MovementCardOverlayContent(
 
                         Spacer(Modifier.height(PassportSpacing.md))
 
-                        FlowRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(PassportSpacing.xs),
-                            verticalArrangement = Arrangement.spacedBy(PassportSpacing.xs),
-                        ) {
-                            MovementOverlayModeOptions.forEach { mode ->
-                                val isSelected = segment.motionType == mode
-                                val containerColor = when {
-                                    isSelected -> MaterialTheme.colorScheme.primaryContainer
-                                    dark -> MaterialTheme.colorScheme.surfaceContainerHighest
-                                    else -> MaterialTheme.colorScheme.surfaceContainerLow
-                                }
-                                val contentColor = if (isSelected) {
-                                    MaterialTheme.colorScheme.onPrimaryContainer
-                                } else {
-                                    MaterialTheme.colorScheme.onSurface
-                                }
-                                val border = if (isSelected) {
-                                    null
-                                } else {
-                                    BorderStroke(
-                                        PassportTokens.borders.standard,
-                                        MaterialTheme.colorScheme.outlineVariant,
-                                    )
-                                }
-
-                                Surface(
-                                    onClick = { onSelectMode(segment, mode) },
-                                    shape = PassportTokens.shapes.buttonShape,
-                                    color = containerColor,
-                                    contentColor = contentColor,
-                                    border = border,
-                                    modifier = Modifier
-                                        .heightIn(min = PassportSpacing.minTouchTarget)
-                                        .semantics {
-                                            selected = isSelected
-                                            role = Role.RadioButton
-                                        },
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(
-                                            horizontal = PassportSpacing.md,
-                                            vertical = PassportSpacing.sm,
-                                        ),
-                                        horizontalArrangement = Arrangement.spacedBy(PassportSpacing.xs),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        if (isSelected) {
-                                            Icon(
-                                                imageVector = Icons.Default.Check,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(16.dp),
-                                            )
-                                        }
-                                        Text(
-                                            text = timelineModeLabel(mode),
-                                            style = MaterialTheme.typography.labelLarge,
-                                        )
-                                    }
-                                }
-                            }
-                        }
+                        MovementModeChipRow(
+                            options = modeOptions,
+                            selectedMode = segment.motionType,
+                            dark = dark,
+                            onSelectMode = { mode -> onSelectMode(segment, mode) },
+                        )
 
                         HorizontalDivider(
                             modifier = Modifier.padding(vertical = PassportSpacing.sm),
@@ -934,12 +954,181 @@ internal fun MovementCardOverlayContent(
                                 .heightIn(min = PassportSpacing.minTouchTarget),
                         ) {
                             Text(
-                                text = "忽略这段移动",
+                                text = if (isGapFill) "清除补录" else "忽略这段移动",
                                 style = MaterialTheme.typography.labelLarge,
                                 color = MaterialTheme.colorScheme.error,
                             )
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun MovementModeChipRow(
+    options: List<MotionType>,
+    selectedMode: MotionType?,
+    dark: Boolean,
+    onSelectMode: (MotionType) -> Unit,
+) {
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(PassportSpacing.xs),
+        verticalArrangement = Arrangement.spacedBy(PassportSpacing.xs),
+    ) {
+        options.forEach { mode ->
+            val isSelected = selectedMode == mode
+            val containerColor = when {
+                isSelected -> MaterialTheme.colorScheme.primaryContainer
+                dark -> MaterialTheme.colorScheme.surfaceContainerHighest
+                else -> MaterialTheme.colorScheme.surfaceContainerLow
+            }
+            val contentColor = if (isSelected) {
+                MaterialTheme.colorScheme.onPrimaryContainer
+            } else {
+                MaterialTheme.colorScheme.onSurface
+            }
+            val border = if (isSelected) {
+                null
+            } else {
+                BorderStroke(
+                    PassportTokens.borders.standard,
+                    MaterialTheme.colorScheme.outlineVariant,
+                )
+            }
+
+            Surface(
+                onClick = { onSelectMode(mode) },
+                shape = PassportTokens.shapes.buttonShape,
+                color = containerColor,
+                contentColor = contentColor,
+                border = border,
+                modifier = Modifier
+                    .heightIn(min = PassportSpacing.minTouchTarget)
+                    .semantics {
+                        selected = isSelected
+                        role = if (selectedMode != null) Role.RadioButton else Role.Button
+                    },
+            ) {
+                Row(
+                    modifier = Modifier.padding(
+                        horizontal = PassportSpacing.md,
+                        vertical = PassportSpacing.sm,
+                    ),
+                    horizontalArrangement = Arrangement.spacedBy(PassportSpacing.xs),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (isSelected) {
+                        Icon(
+                            imageVector = Icons.Default.Check,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                    Text(
+                        text = timelineModeLabel(mode),
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun SignalGapOverlayContent(
+    startUtcMillis: Long,
+    endUtcMillis: Long,
+    onSelectMode: (MotionType) -> Unit,
+    onFillAsStay: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val dark = isSystemInDarkTheme()
+    val timeRange = formatSignalGapOverlayTimeRange(startUtcMillis, endUtcMillis)
+    val metaText = formatSignalGapOverlayMeta(startUtcMillis, endUtcMillis)
+
+    BoxWithConstraints(
+        modifier = modifier.fillMaxSize(),
+        contentAlignment = Alignment.BottomCenter,
+    ) {
+        val cardMaxHeight = (maxHeight * 0.60f).coerceAtLeast(240.dp)
+        Surface(
+            shape = PassportTokens.shapes.bottomDrawerOverlayShape,
+            color = overlayCardContainerColor(),
+            contentColor = MaterialTheme.colorScheme.onSurface,
+            tonalElevation = 0.dp,
+            shadowElevation = 8.dp,
+            modifier = Modifier
+                .widthIn(max = 560.dp)
+                .fillMaxWidth()
+                .heightIn(max = cardMaxHeight)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {},
+                ),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
+                    .verticalScroll(rememberScrollState())
+                    .padding(
+                        start = PassportTokens.content.cardHorizontalPadding,
+                        end = PassportTokens.content.cardHorizontalPadding,
+                        top = 28.dp,
+                        bottom = PassportSpacing.md,
+                    ),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(PassportSpacing.xxs)) {
+                    Text(
+                        text = timeRange,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = metaText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
+                Spacer(Modifier.height(PassportSpacing.md))
+
+                Text(
+                    text = "补录这段出行方式",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(PassportSpacing.xs))
+
+                MovementModeChipRow(
+                    options = ManualGapFillModeOptions,
+                    selectedMode = null,
+                    dark = dark,
+                    onSelectMode = onSelectMode,
+                )
+
+                HorizontalDivider(
+                    modifier = Modifier.padding(vertical = PassportSpacing.sm),
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                )
+
+                TextButton(
+                    onClick = onFillAsStay,
+                    shape = PassportTokens.shapes.buttonShape,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = PassportSpacing.minTouchTarget),
+                ) {
+                    Text(
+                        text = "补录为停留",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
         }
@@ -1085,6 +1274,89 @@ private fun MovementOverlayMultiPreview() {
                 pages = listOf(seg1, seg2),
                 onSelectMode = { _, _ -> },
                 onIgnore = {},
+            )
+        }
+    }
+}
+
+@Preview(name = "Signal Gap Overlay · Light", showBackground = true, widthDp = 393, heightDp = 852)
+@Preview(
+    name = "Signal Gap Overlay · Dark",
+    showBackground = true,
+    widthDp = 393,
+    heightDp = 852,
+    uiMode = Configuration.UI_MODE_NIGHT_YES,
+)
+@Composable
+private fun SignalGapOverlayPreview() {
+    PassportTheme {
+        Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.36f))) {
+            SignalGapOverlayContent(
+                startUtcMillis = 1_760_000_000_000L,
+                endUtcMillis = 1_760_001_500_000L,
+                onSelectMode = {},
+                onFillAsStay = {},
+            )
+        }
+    }
+}
+
+@Preview(name = "Movement Overlay · Merged Gap Fill · Light", showBackground = true, widthDp = 393, heightDp = 852)
+@Preview(
+    name = "Movement Overlay · Merged Gap Fill · Dark",
+    showBackground = true,
+    widthDp = 393,
+    heightDp = 852,
+    uiMode = Configuration.UI_MODE_NIGHT_YES,
+)
+@Composable
+private fun MovementOverlayMergedGapFillPreview() {
+    val realSeg = previewMovementSegment("mov-real", 1_760_000_000_000L, 1_760_000_600_000L, MotionType.VEHICLE, 3_400.0)
+    val gapFillSeg = previewMovementSegment(
+        id = gapFillSegmentId(1_760_000_600_000L, 1_760_001_680_000L),
+        startUtcMillis = 1_760_000_600_000L,
+        endUtcMillis = 1_760_001_680_000L,
+        motionType = MotionType.VEHICLE,
+        distanceMeters = 0.0,
+    ).copy(
+        inferenceSource = SegmentInferenceSource.USER_CORRECTION,
+        startBoundaryQuality = BoundaryQuality.APPROXIMATE,
+        endBoundaryQuality = BoundaryQuality.APPROXIMATE,
+    )
+    PassportTheme {
+        Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.36f))) {
+            MovementCardOverlayContent(
+                sessionKey = 1,
+                pages = listOf(gapFillSeg, realSeg),
+                onSelectMode = { _, _ -> },
+                onIgnore = {},
+            )
+        }
+    }
+}
+
+@Preview(name = "Signal Gap Timeline Row · Light", showBackground = true, widthDp = 393)
+@Preview(
+    name = "Signal Gap Timeline Row · Dark",
+    showBackground = true,
+    widthDp = 393,
+    uiMode = Configuration.UI_MODE_NIGHT_YES,
+)
+@Composable
+private fun SignalGapTimelineRowPreview() {
+    PassportTheme {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(MaterialTheme.colorScheme.background)
+                .padding(horizontal = PassportSpacing.md, vertical = PassportSpacing.sm)
+                .height(56.dp),
+        ) {
+            TimelineRail(kind = TimelineRailKind.SIGNAL_GAP, hasAbove = true, hasBelow = true)
+            SignalGapTimelineRow(
+                gap = LifeTimelineEntry.SignalGap(1_760_000_000_000L, 1_760_001_080_000L),
+                onClick = {},
+                modifier = Modifier.weight(1f),
             )
         }
     }

@@ -172,6 +172,16 @@ data class PassportBorderTokens(
     val floating: Dp = 1.dp,
 )
 
+internal object TimelineRailTokens {
+    val railWidth: Dp = 36.dp
+    val lineWidth: Dp = 2.dp
+    val nodeSize: Dp = 12.dp
+    val gapDashLength: Dp = 4.dp
+    val gapDashGap: Dp = 4.dp
+    val placeholderDashLength: Dp = 6.dp
+    val placeholderDashGap: Dp = 4.dp
+}
+
 @Immutable
 data class PassportComponentTokens(
     val primaryNavigationHeight: Dp = 64.dp,

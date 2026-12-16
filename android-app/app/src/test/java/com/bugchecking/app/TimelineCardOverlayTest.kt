@@ -418,4 +418,31 @@ class TimelineCardOverlayTest {
             shapes.bottomDrawerOverlayShape,
         )
     }
+
+    @Test
+    fun `signalGap overlay reconciliation formatting and manual gap-fill confirmation bypass`() {
+        val start = utcMillis(2026, 5, 1, 10, 10)
+        val end = utcMillis(2026, 5, 1, 10, 35)
+        val gapState = TimelineCardOverlayState.SignalGap(start, end)
+        val day = java.time.LocalDate.of(2026, 5, 1)
+        val timelineWithGap = listOf(LifeTimelineDay(day, listOf(LifeTimelineEntry.SignalGap(start, end))))
+        val timelineWithoutGap = listOf(LifeTimelineDay(day, emptyList()))
+
+        assertSame(gapState, reconcileOverlayState(gapState, emptyList(), emptyMap(), timelineWithGap))
+        assertNull(reconcileOverlayState(gapState, emptyList(), emptyMap(), timelineWithoutGap))
+        assertEquals("10:10 – 10:35", formatSignalGapOverlayTimeRange(start, end, utc))
+        assertEquals("未记录 · 25 分钟", formatSignalGapOverlayMeta(start, end))
+
+        val gapFillSeg = movementSegment(
+            id = gapFillSegmentId(start, end),
+            startUtcMillis = start,
+            endUtcMillis = end,
+            motionType = MotionType.VEHICLE,
+            confidence = 100,
+            distanceMeters = 0.0,
+            inferenceSource = SegmentInferenceSource.USER_CORRECTION,
+        )
+        assertEquals("约25 分钟 · 手动补录", formatMovementOverlayMeta(gapFillSeg))
+        assertFalse(shouldConfirmMovementCorrection(gapFillSeg, MotionType.WALKING))
+    }
 }

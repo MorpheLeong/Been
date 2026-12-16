@@ -14,6 +14,9 @@ internal data class HomeUiSnapshot(
     val settings: LifeTrackingSettings, val runtime: LifeTrackingRuntimeState,
     val segments: List<JourneySegment>, val regions: Map<String, StayRegion>, val edits: Map<String, StayUserEdit>,
     val timeline: List<LifeTimelineDay>, val revision: Long, val zone: String,
+    val gapFills: List<JourneyCorrection> = emptyList(),
+    val overlaySegments: List<JourneySegment> = segments,
+    val overlayEdits: Map<String, StayUserEdit> = edits,
 )
 internal data class HomeLoadState(val snapshot: HomeUiSnapshot? = null, val loading: Boolean = true, val failed: Boolean = false)
 internal class ObsoleteHomeLoad : RuntimeException()
@@ -60,11 +63,47 @@ internal fun readHomeUiSnapshot(db: PassportDb, context: android.content.Context
         checkpoint(); val regions = repository.stayRegions(segments.map { it.id })
         checkpoint(); val incomingEdits = repository.stayUserEdits(segments.map { it.id })
         val edits = previous?.edits?.takeIf { it == incomingEdits } ?: incomingEdits
+        checkpoint(); val incomingGapFills = repository.gapFillsBetween(end - 31L * 24 * 60 * 60 * 1000, end)
+        val gapFills = previous?.gapFills?.takeIf { it == incomingGapFills } ?: incomingGapFills
         val zone = java.time.ZoneId.systemDefault()
-        checkpoint(); val timeline = if (previous != null && previous.zone == zone.id && previous.tracks === tracks && previous.segments === segments && previous.edits === edits && previous.regions === regions) previous.timeline else composedLifeTimeline(tracks, segments, edits, zone, regions)
+        val sameInputs = previous != null &&
+            previous.zone == zone.id &&
+            previous.tracks === tracks &&
+            previous.segments === segments &&
+            previous.edits === edits &&
+            previous.regions === regions &&
+            previous.gapFills === gapFills
+        checkpoint(); val materializedGapFills = if (sameInputs) emptyList() else {
+            materializeGapFillSegments(segments, edits, tracks, gapFills, zone, regions)
+        }
+        checkpoint(); val fusedManualStays = if (sameInputs) FusedManualStayBundle() else {
+            materializeFusedManualStays(segments, edits, tracks, zone, regions)
+        }
+        val overlaySegments = if (sameInputs) {
+            previous!!.overlaySegments
+        } else if (materializedGapFills.isEmpty() && fusedManualStays.segments.isEmpty()) {
+            segments
+        } else {
+            segments + materializedGapFills + fusedManualStays.segments
+        }
+        val overlayEdits = if (sameInputs) {
+            previous!!.overlayEdits
+        } else if (fusedManualStays.edits.isEmpty()) {
+            edits
+        } else {
+            edits + fusedManualStays.edits
+        }
+        checkpoint(); val timeline = if (sameInputs) {
+            previous!!.timeline
+        } else {
+            composedLifeTimeline(tracks, segments, edits, zone, regions, gapFills, materializedGapFills, fusedManualStays)
+        }
         checkpoint(); val revision = db.dataRevision()
         database.setTransactionSuccessful()
-        return HomeUiSnapshot(destinations,qrs,tracks,places,profile,volume,timeout,settings,runtime,segments,regions,edits,timeline,revision,zone.id)
+        return HomeUiSnapshot(
+            destinations, qrs, tracks, places, profile, volume, timeout, settings, runtime,
+            segments, regions, edits, timeline, revision, zone.id, gapFills, overlaySegments, overlayEdits,
+        )
     } finally { database.endTransaction() }
 }
 

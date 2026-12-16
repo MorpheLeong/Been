@@ -1073,7 +1073,7 @@ class LifeJourneyRepository(private val db: PassportDb) : TimelineRepository, Jo
         val protectedRanges = db.readableDatabase.rawQuery(
             """SELECT start_utc,end_utc FROM (
                 SELECT corrected_start_utc AS start_utc,corrected_end_utc AS end_utc FROM journey_correction
-                WHERE corrected_motion_type IS NOT NULL
+                WHERE corrected_motion_type IS NOT NULL AND segment_id NOT LIKE 'gap-fill:%'
                 UNION SELECT arrival_utc,arrival_utc+MAX(1,COALESCE(stay_duration_seconds,0)*1000) FROM stay_episode_edit
                 UNION SELECT arrival_utc,arrival_utc+MAX(1,COALESCE(stay_duration_seconds,0)*1000) FROM stay_user_edit
             ) WHERE start_utc<CAST(? AS INTEGER) AND end_utc>CAST(? AS INTEGER) ORDER BY 1,2""".trimIndent(),
@@ -1271,7 +1271,12 @@ class LifeJourneyRepository(private val db: PassportDb) : TimelineRepository, Jo
         // Include values, not only edit IDs: editing an already-protected record invalidates a proposal.
         for (table in listOf("stay_episode_edit", "stay_user_edit", "journey_correction")) {
             append(table)
-            db.readableDatabase.rawQuery("SELECT * FROM $table ORDER BY 1", null).use { c ->
+            val query = if (table == "journey_correction") {
+                "SELECT * FROM journey_correction WHERE segment_id NOT LIKE 'gap-fill:%' ORDER BY 1"
+            } else {
+                "SELECT * FROM $table ORDER BY 1"
+            }
+            db.readableDatabase.rawQuery(query, null).use { c ->
                 while (c.moveToNext()) for (column in 0 until c.columnCount) {
                     val value = if (c.isNull(column)) null else c.getString(column)
                     append('|').append(value?.length ?: -1).append(':').append(value)
@@ -1639,7 +1644,8 @@ class LifeJourneyRepository(private val db: PassportDb) : TimelineRepository, Jo
         val occupied = rawQuery(
             """SELECT start_utc,end_utc FROM journey_segment WHERE kind='MOVEMENT' AND inference_source='USER_CORRECTION'
                 UNION SELECT corrected_start_utc,corrected_end_utc FROM journey_correction
-                WHERE corrected_motion_type IS NOT NULL AND corrected_start_utc IS NOT NULL
+                WHERE corrected_motion_type IS NOT NULL AND segment_id NOT LIKE 'gap-fill:%'
+                    AND corrected_start_utc IS NOT NULL
                     AND corrected_end_utc IS NOT NULL""".trimIndent(), null,
         ).use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.getLong(0) to cursor.getLong(1)) } }.toMutableList()
         val proposals = readSegments(this, "stay_proposal", Long.MIN_VALUE, Long.MAX_VALUE)
@@ -1743,7 +1749,8 @@ class LifeJourneyRepository(private val db: PassportDb) : TimelineRepository, Jo
             """SELECT start_utc,end_utc FROM journey_segment WHERE kind='STAY' OR
                 (kind='MOVEMENT' AND inference_source='USER_CORRECTION')
                 UNION SELECT corrected_start_utc,corrected_end_utc FROM journey_correction
-                WHERE corrected_motion_type IS NOT NULL AND corrected_start_utc IS NOT NULL
+                WHERE corrected_motion_type IS NOT NULL AND segment_id NOT LIKE 'gap-fill:%'
+                    AND corrected_start_utc IS NOT NULL
                     AND corrected_end_utc IS NOT NULL""".trimIndent(), null,
         ).use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.getLong(0) to cursor.getLong(1)) } }
         val next = reconcileMovementProposals(proposals, protected).associateBy(JourneySegment::id)
@@ -2098,13 +2105,99 @@ class LifeJourneyRepository(private val db: PassportDb) : TimelineRepository, Jo
     fun movementCorrectionRangesBetween(startUtcMillis: Long, endUtcMillis: Long): List<LongRange> =
         db.readableDatabase.rawQuery(
             """SELECT corrected_start_utc,corrected_end_utc FROM journey_correction
-                WHERE corrected_motion_type IS NOT NULL
+                WHERE corrected_motion_type IS NOT NULL AND segment_id NOT LIKE 'gap-fill:%'
                 AND corrected_start_utc IS NOT NULL AND corrected_end_utc IS NOT NULL
                 AND corrected_start_utc<? AND corrected_end_utc>? ORDER BY corrected_start_utc""".trimIndent(),
             arrayOf(endUtcMillis.toString(), startUtcMillis.toString()),
         ).use { cursor -> buildList {
             while (cursor.moveToNext()) add(cursor.getLong(0)..cursor.getLong(1))
         } }
+
+    @Synchronized
+    fun gapFillsBetween(startUtcMillis: Long, endUtcMillis: Long): List<JourneyCorrection> =
+        db.readableDatabase.rawQuery(
+            """SELECT id,segment_id,corrected_motion_type,corrected_place_name,corrected_start_utc,
+                corrected_end_utc,created_at_utc FROM journey_correction
+                WHERE segment_id LIKE 'gap-fill:%'
+                AND corrected_motion_type IS NOT NULL
+                AND corrected_start_utc IS NOT NULL AND corrected_end_utc IS NOT NULL
+                AND corrected_start_utc<=? AND corrected_end_utc>=?
+                ORDER BY corrected_start_utc,created_at_utc""".trimIndent(),
+            arrayOf(endUtcMillis.toString(), startUtcMillis.toString()),
+        ).use { cursor -> buildList {
+            while (cursor.moveToNext()) {
+                val motion = runCatching { MotionType.valueOf(cursor.getString(2)) }.getOrNull() ?: continue
+                add(
+                    JourneyCorrection(
+                        id = cursor.getString(0),
+                        segmentId = cursor.getString(1),
+                        correctedMotionType = motion,
+                        correctedPlaceName = cursor.getString(3),
+                        correctedStartUtcMillis = cursor.getLong(4),
+                        correctedEndUtcMillis = cursor.getLong(5),
+                        createdAtUtcMillis = cursor.getLong(6),
+                    ),
+                )
+            }
+        } }
+
+    @Synchronized
+    fun saveGapFill(
+        startUtcMillis: Long,
+        endUtcMillis: Long,
+        motionType: MotionType,
+        nowUtcMillis: Long = System.currentTimeMillis(),
+    ): JourneyCorrection {
+        require(endUtcMillis > startUtcMillis) { "gap fill end must exceed start: $startUtcMillis..$endUtcMillis" }
+        require(motionType in ManualGapFillModeOptions) { "unsupported gap fill mode: $motionType" }
+        val key = gapFillSegmentId(startUtcMillis, endUtcMillis)
+        val correction = JourneyCorrection(
+            id = key,
+            segmentId = key,
+            correctedMotionType = motionType,
+            correctedPlaceName = null,
+            correctedStartUtcMillis = startUtcMillis,
+            correctedEndUtcMillis = endUtcMillis,
+            createdAtUtcMillis = nowUtcMillis,
+        )
+        db.writableDatabase.insertWithOnConflict(
+            "journey_correction",
+            null,
+            correction.toValues(),
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
+        return correction
+    }
+
+    @Synchronized
+    fun updateGapFillMode(
+        correctionSegmentId: String,
+        motionType: MotionType,
+        nowUtcMillis: Long = System.currentTimeMillis(),
+    ): Boolean {
+        if (!correctionSegmentId.startsWith(GAP_FILL_SEGMENT_PREFIX)) return false
+        require(motionType in ManualGapFillModeOptions) { "unsupported gap fill mode: $motionType" }
+        val updated = db.writableDatabase.update(
+            "journey_correction",
+            ContentValues().apply {
+                put("corrected_motion_type", motionType.name)
+                put("created_at_utc", nowUtcMillis)
+            },
+            "segment_id=? AND segment_id LIKE 'gap-fill:%'",
+            arrayOf(correctionSegmentId),
+        )
+        return updated > 0
+    }
+
+    @Synchronized
+    fun deleteGapFill(correctionSegmentId: String): Boolean {
+        if (!correctionSegmentId.startsWith(GAP_FILL_SEGMENT_PREFIX)) return false
+        return db.writableDatabase.delete(
+            "journey_correction",
+            "segment_id=? AND segment_id LIKE 'gap-fill:%'",
+            arrayOf(correctionSegmentId),
+        ) > 0
+    }
 
     @Synchronized
     fun upsertDailySummary(summary: DailyJourneySummary) {
@@ -2199,6 +2292,11 @@ class LifeJourneyRepository(private val db: PassportDb) : TimelineRepository, Jo
             delete("visit_episode", "start_utc<=? AND end_utc>=?", arrayOf(end.toString(), start.toString()))
             delete("health_overlay", "start_utc<=? AND end_utc>=?", arrayOf(end.toString(), start.toString()))
             delete("daily_journey_summary", "local_date=? AND zone_id=?", arrayOf(date.toString(), zoneId.id))
+            delete(
+                "journey_correction",
+                "segment_id LIKE 'gap-fill:%' AND corrected_start_utc<=? AND corrected_end_utc>=?",
+                arrayOf(end.toString(), start.toString()),
+            )
             execSQL("UPDATE journey_derivation_state SET rebuild_required=1 WHERE id=1")
         }
     }

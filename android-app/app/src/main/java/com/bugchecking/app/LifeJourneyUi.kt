@@ -4,16 +4,23 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Route
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -21,14 +28,27 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.foundation.clickable
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -55,8 +75,17 @@ internal sealed interface LifeTimelineEntry {
             else stayEdit?.arrivalUtcMillis ?: segment.startUtcMillis
     }
 
-
+    data class SignalGap(
+        val startUtcMillis: Long,
+        val endUtcMillis: Long,
+    ) : LifeTimelineEntry {
+        override val stableKey: String = "signal-gap-$startUtcMillis-$endUtcMillis"
+        override val timeUtcMillis: Long = startUtcMillis
+        val durationMillis: Long get() = (endUtcMillis - startUtcMillis).coerceAtLeast(0L)
+    }
 }
+
+internal enum class TimelineRailKind { NODE, MOVEMENT, SIGNAL_GAP }
 
 internal data class LifeTimelineDay(val date: LocalDate, val entries: List<LifeTimelineEntry>)
 
@@ -74,19 +103,41 @@ internal fun composedLifeTimeline(
     edits: Map<String, StayUserEdit>,
     zone: ZoneId = ZoneId.systemDefault(),
     regions: Map<String, StayRegion> = emptyMap(),
+    gapFills: List<JourneyCorrection> = emptyList(),
+    preMaterializedGapFills: List<JourneySegment>? = null,
+    preFusedManualStays: FusedManualStayBundle? = null,
 ): List<LifeTimelineDay> {
-    val displayEvents = composeJourneyDisplay(segments, edits, tracks.map { it.time }, zone, regions)
+    val passiveDays = passiveTimelineDates(segments, edits, zone)
+    val virtualGapFills = preMaterializedGapFills
+        ?: materializeGapFillSegments(segments, edits, tracks, gapFills, zone, regions)
+    val fusedManualStays = preFusedManualStays
+        ?: materializeFusedManualStays(segments, edits, tracks, zone, regions)
+    val standaloneTracks = if (fusedManualStays.fusedTrackIds.isEmpty()) {
+        tracks
+    } else {
+        tracks.filterNot { it.id in fusedManualStays.fusedTrackIds }
+    }
+    val effectiveSegments = buildList(segments.size + virtualGapFills.size + fusedManualStays.segments.size) {
+        addAll(segments)
+        addAll(virtualGapFills)
+        addAll(fusedManualStays.segments)
+    }
+    val effectiveEdits = if (fusedManualStays.edits.isEmpty()) edits else edits + fusedManualStays.edits
+    val displayEvents = composeJourneyDisplay(effectiveSegments, effectiveEdits, standaloneTracks.map { it.time }, zone, regions)
     val mergedStayKeys = mutableSetOf<String>()
-    val checkInEntries = tracks.map { track ->
+    val checkInEntries = standaloneTracks.map { track ->
         val matchedStay = displayEvents.firstOrNull { event ->
-            event.key !in mergedStayKeys && stayMatchesConfirmedCheckIn(event, track, edits, regions)
+            event.key !in mergedStayKeys && stayMatchesConfirmedCheckIn(event, track, effectiveEdits, regions)
         }
         if (matchedStay != null) {
             mergedStayKeys += matchedStay.key
+            val trackDurationMillis = track.stayDurationSeconds?.takeIf { it > 0L }?.times(1000L) ?: 0L
+            val mergedStart = if (trackDurationMillis > 0L) minOf(matchedStay.startUtcMillis, track.time) else matchedStay.startUtcMillis
+            val mergedEnd = if (trackDurationMillis > 0L) maxOf(matchedStay.endUtcMillis, track.time + trackDurationMillis) else matchedStay.endUtcMillis
             LifeTimelineEntry.CheckIn(
                 track = track,
-                mergedStayStartUtcMillis = matchedStay.startUtcMillis,
-                mergedStayDurationMillis = matchedStay.elapsedMillis,
+                mergedStayStartUtcMillis = mergedStart,
+                mergedStayDurationMillis = (mergedEnd - mergedStart).coerceAtLeast(0L),
             )
         } else {
             LifeTimelineEntry.CheckIn(track)
@@ -95,14 +146,22 @@ internal fun composedLifeTimeline(
     val segmentEntries = displayEvents
         .filter { it.key !in mergedStayKeys }
         .map { event ->
-            val primaryEdit = event.sources.firstNotNullOfOrNull { edits[it.id]?.takeUnless(StayUserEdit::suppressed) }
-                ?: edits[event.sources.first().id]
+            val primaryEdit = event.sources.firstNotNullOfOrNull { effectiveEdits[it.id]?.takeUnless(StayUserEdit::suppressed) }
+                ?: effectiveEdits[event.sources.first().id]
             LifeTimelineEntry.Segment(event.sources.first(), primaryEdit, event)
         }
     val entries = checkInEntries + segmentEntries
     return entries.groupBy { Instant.ofEpochMilli(it.timeUtcMillis).atZone(zone).toLocalDate() }
         .entries.sortedByDescending { it.key }.map { (date, rows) ->
-            LifeTimelineDay(date, rows.sortedWith(compareByDescending<LifeTimelineEntry> { it.timeUtcMillis }.thenBy { it.stableKey }))
+            val withGaps = if (date in passiveDays) rows + detectDaySignalGaps(rows) else rows
+            LifeTimelineDay(
+                date,
+                withGaps.sortedWith(
+                    compareByDescending<LifeTimelineEntry> { it.timeUtcMillis }
+                        .thenByDescending { timelineEntryInterval(it).endUtcMillis }
+                        .thenBy { it.stableKey },
+                ),
+            )
         }
 }
 
@@ -501,6 +560,146 @@ internal fun movementDisplayRuns(display: JourneyDisplayEvent): List<List<Journe
         }
     }
     return runs
+}
+
+@Composable
+internal fun TimelineRail(
+    kind: TimelineRailKind,
+    hasAbove: Boolean,
+    hasBelow: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val dark = isSystemInDarkTheme()
+    val solidColor = MaterialTheme.colorScheme.outlineVariant
+    val gapLineColor = MaterialTheme.colorScheme.outline.copy(alpha = if (dark) 0.65f else 0.55f)
+    Box(modifier.width(TimelineRailTokens.railWidth).fillMaxHeight()) {
+        when (kind) {
+            TimelineRailKind.MOVEMENT -> {
+                Box(
+                    Modifier.align(Alignment.Center)
+                        .width(TimelineRailTokens.lineWidth)
+                        .fillMaxHeight()
+                        .background(solidColor),
+                )
+            }
+            TimelineRailKind.SIGNAL_GAP -> {
+                Canvas(Modifier.fillMaxWidth().fillMaxHeight()) {
+                    val centerX = size.width / 2f
+                    val strokePx = TimelineRailTokens.lineWidth.toPx()
+                    val dashPx = TimelineRailTokens.gapDashLength.toPx()
+                    val gapPx = TimelineRailTokens.gapDashGap.toPx()
+                    drawLine(
+                        color = gapLineColor,
+                        start = Offset(centerX, 0f),
+                        end = Offset(centerX, size.height),
+                        strokeWidth = strokePx,
+                        cap = StrokeCap.Round,
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(dashPx, gapPx), 0f),
+                    )
+                }
+            }
+            TimelineRailKind.NODE -> {
+                if (hasAbove) Box(
+                    Modifier.align(Alignment.TopCenter)
+                        .width(TimelineRailTokens.lineWidth)
+                        .fillMaxHeight(0.5f)
+                        .background(solidColor),
+                )
+                if (hasBelow) Box(
+                    Modifier.align(Alignment.BottomCenter)
+                        .width(TimelineRailTokens.lineWidth)
+                        .fillMaxHeight(0.5f)
+                        .background(solidColor),
+                )
+                Surface(
+                    modifier = Modifier.align(Alignment.Center).size(TimelineRailTokens.nodeSize),
+                    shape = PassportTokens.shapes.full,
+                    color = MaterialTheme.colorScheme.tertiary,
+                ) {}
+            }
+        }
+    }
+}
+
+@Composable
+internal fun SignalGapTimelineRow(
+    gap: LifeTimelineEntry.SignalGap,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    zoneId: ZoneId = ZoneId.systemDefault(),
+) {
+    val dark = isSystemInDarkTheme()
+    val borderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = if (dark) 0.55f else 0.50f)
+    val durationText = formatFriendlyDuration(gap.durationMillis)
+    val startClock = formatLifeJourneyClockTime(gap.startUtcMillis, zoneId)
+    val endClock = formatLifeJourneyClockTime(gap.endUtcMillis, zoneId)
+    val cornerRadiusDp = PassportTokens.shapes.fieldCornerRadius
+    val strokeWidthDp = PassportTokens.borders.standard
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = PassportSpacing.minTouchTarget)
+            .clip(PassportTokens.shapes.fieldShape)
+            .background(Color.Transparent)
+            .drawBehind {
+                val strokePx = strokeWidthDp.toPx()
+                val dashPx = TimelineRailTokens.placeholderDashLength.toPx()
+                val gapPx = TimelineRailTokens.placeholderDashGap.toPx()
+                val radiusPx = cornerRadiusDp.toPx()
+                drawRoundRect(
+                    color = borderColor,
+                    topLeft = Offset(strokePx / 2f, strokePx / 2f),
+                    size = androidx.compose.ui.geometry.Size(
+                        (size.width - strokePx).coerceAtLeast(0f),
+                        (size.height - strokePx).coerceAtLeast(0f),
+                    ),
+                    cornerRadius = CornerRadius(radiusPx, radiusPx),
+                    style = Stroke(
+                        width = strokePx,
+                        cap = StrokeCap.Round,
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(dashPx, gapPx), 0f),
+                    ),
+                )
+            }
+            .clickable(onClick = onClick)
+            .semantics(mergeDescendants = true) {
+                role = Role.Button
+                contentDescription = "未记录路段，$startClock 至 $endClock，时长 $durationText，点按补录"
+            }
+            .padding(
+                horizontal = PassportTokens.content.cardHorizontalPadding,
+                vertical = PassportSpacing.xs,
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            text = "未记录 · $durationText",
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+        )
+        Spacer(Modifier.width(PassportSpacing.sm))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Default.Add,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                modifier = Modifier.size(14.dp),
+            )
+            Text(
+                text = "补录",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+            )
+        }
+    }
 }
 
 @Composable
