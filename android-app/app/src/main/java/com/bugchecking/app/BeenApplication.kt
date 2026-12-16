@@ -19,6 +19,7 @@ class BeenApplication : Application(), Configuration.Provider {
         Log.i(BootCaptureRecovery.LOG_TAG, "application_workmanager_initialize")
         WorkManager.getInstance(this)
         Log.i(BootCaptureRecovery.LOG_TAG, "application_workmanager_ready")
+        LifeTrackingCoordinator.registerOsPowerObserver(this)
         CaptureRecovery.schedule(this, "process_start")
     }
 

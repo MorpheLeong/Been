@@ -732,6 +732,14 @@ class LifeJourneyRepository(private val db: PassportDb) : TimelineRepository, Jo
         )
     }
 
+    @Synchronized
+    fun isCaptureChannelHealthy(channel: String): Boolean = db.readableDatabase.rawQuery(
+        "SELECT status FROM capture_channel_state WHERE channel=? LIMIT 1",
+        arrayOf(channel),
+    ).use { cursor ->
+        cursor.moveToFirst() && cursor.getString(0) in setOf("ACCEPTED", "DELIVERING")
+    }
+
     override fun appendSystemEvent(event: TrackingEvent): Long = insertTrackingEvent(event)
 
     @Synchronized
@@ -846,6 +854,13 @@ class LifeJourneyRepository(private val db: PassportDb) : TimelineRepository, Jo
             ORDER BY started_at_utc DESC LIMIT 1""".trimIndent(),
         null,
     ).use { cursor -> if (cursor.moveToFirst()) cursor.toStayDetection() else null }
+
+    @Synchronized
+    fun activeConfirmedStayAnchor(): LocationSample? {
+        val active = activeStayDetection() ?: return null
+        if (active.state != StayDetectionState.CONFIRMED_STAY) return null
+        return locationSample(active.anchorSampleId)
+    }
 
     @Synchronized
     fun stayDetection(id: String): StayDetection? = db.readableDatabase.rawQuery(

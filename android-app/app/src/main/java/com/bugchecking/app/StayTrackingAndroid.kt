@@ -329,6 +329,9 @@ class StayGeofenceReceiver : BroadcastReceiver() {
                     elapsedRealtimeNanos = SystemClock.elapsedRealtimeNanos(),
                     stayId = repository.activeStayDetection()?.id,
                 ))
+                if (type == TrackingEventType.GEOFENCE_EXIT) {
+                    LifeTrackingCoordinator.onMotionSuspected(context, "geofence_exit")
+                }
                 LifeJourneyProcessingWorker.enqueue(context)
             } finally {
                 pending.finish()

@@ -24,6 +24,7 @@ import android.hardware.TriggerEventListener
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.os.PowerManager
 import android.os.SystemClock
 import android.os.UserManager
 import android.provider.Settings
@@ -142,9 +143,11 @@ class ActivityTransitionReceiver : BroadcastReceiver() {
                         reason = observation.rawType,
                     ))
                 }
-                if (!CaptureRecovery.isReplay(intent)) observations.lastOrNull()?.let { LifeTrackingCoordinator.updateMotion(context, it.type) }
-                if (!CaptureRecovery.isReplay(intent)) repository.recordCaptureDelivery("GMS_TRANSITION", fresh = true, deliveredAtUtcMillis = nowUtcMillis)
-                if (!CaptureRecovery.isReplay(intent)) LifeTrackingCoordinator.recordActivityDelivery(context)
+                if (!CaptureRecovery.isReplay(intent)) {
+                    repository.recordCaptureDelivery("GMS_TRANSITION", fresh = true, deliveredAtUtcMillis = nowUtcMillis)
+                    LifeTrackingCoordinator.recordActivityDelivery(context)
+                    observations.lastOrNull()?.let { LifeTrackingCoordinator.updateMotion(context, it.type) }
+                }
                 LifeJourneyProcessingWorker.enqueue(context)
 
 
@@ -167,15 +170,23 @@ class ActivitySampleReceiver : BroadcastReceiver() {
                 val settings = repository.settings()
                 if (settings.appMode != AppTrackingMode.LIFE_JOURNEY || !settings.passiveEnabled) return false
                 val receivedAt = CaptureRecovery.receivedUtc(intent)
-                val channel = if (intent.action == LifeTrackingCoordinator.ACTION_ACTIVITY_HEARTBEAT) {
+                val isHeartbeat = intent.action == LifeTrackingCoordinator.ACTION_ACTIVITY_HEARTBEAT
+                val channel = if (isHeartbeat) {
                     "GMS_ACTIVITY_HEARTBEAT"
                 } else "GMS_ACTIVITY_SAMPLE"
-                if (!CaptureRecovery.isReplay(intent)) repository.recordCaptureDelivery(channel, fresh = true, deliveredAtUtcMillis = receivedAt)
-                if (!CaptureRecovery.isReplay(intent)) LifeTrackingCoordinator.recordActivityDelivery(context)
+                val isReplay = CaptureRecovery.isReplay(intent)
+                if (!isReplay) repository.recordCaptureDelivery(channel, fresh = true, deliveredAtUtcMillis = receivedAt)
+                if (!isReplay) LifeTrackingCoordinator.recordActivityDelivery(context)
                 val detected = result.mostProbableActivity
-                if (detected.confidence < 75) return true
+                if (detected.confidence < 75) {
+                    if (!isReplay) LifeTrackingCoordinator.syncPowerProfile(context)
+                    return true
+                }
                 val motion = detectedActivityToMotion(detected.type)
-                if (motion == MotionType.UNKNOWN) return true
+                if (motion == MotionType.UNKNOWN) {
+                    if (!isReplay) LifeTrackingCoordinator.syncPowerProfile(context)
+                    return true
+                }
                 val observation = ActivityObservation(
                     utcMillis = receivedAt,
                     elapsedRealtimeNanos = CaptureRecovery.receivedElapsed(intent),
@@ -194,8 +205,11 @@ class ActivitySampleReceiver : BroadcastReceiver() {
                     activityObservationId = id,
                     reason = observation.rawType,
                 ))
-                if (!CaptureRecovery.isReplay(intent)) LifeTrackingCoordinator.updateMotion(context, motion)
-                LifeJourneyProcessingWorker.enqueue(context)
+                if (!isReplay) LifeTrackingCoordinator.updateMotion(context, motion)
+                val currentProfile = LifeTrackingCoordinator.currentPowerProfile(context)
+                if (isReplay || CapturePowerPolicy.shouldEnqueueDerivationOnActivitySample(currentProfile, motion, isHeartbeat)) {
+                    LifeJourneyProcessingWorker.enqueue(context)
+                }
              } finally { if (!CaptureRecovery.isReplay(intent) && intent.action != LifeTrackingCoordinator.ACTION_ACTIVITY_HEARTBEAT) LifeTrackingCoordinator.stopBoundedActivitySample(context) }
 
             return true
@@ -230,6 +244,9 @@ class PassiveLocationReceiver : BroadcastReceiver() {
                 LifeTrackingCoordinator.ACTION_PRIMARY_LOCATION -> LocationIngestChannel.GMS_FUSED
                 else -> LocationIngestChannel.UNKNOWN
             }
+            val isReplay = CaptureRecovery.isReplay(intent)
+            var hasNewlyStoredSample = false
+            var hasNewlyStoredFreshSample = false
             val speedHints = locations.mapNotNull { location ->
                 val sample = location.toLifeSample(passive = true)
                 if (!sample.isValid()) return@mapNotNull null
@@ -243,13 +260,21 @@ class PassiveLocationReceiver : BroadcastReceiver() {
                     freshness,
                 )
                 val saved = (appended as? LocationFactAppendResult.Stored)?.sample
-                if (saved != null && freshness == LocationFreshness.FRESH && !CaptureRecovery.isReplay(intent)) {
-                    BootCaptureRecovery.recordFreshCallback(context, repository, saved.id, channel)
+                if (saved != null) {
+                    hasNewlyStoredSample = true
+                    if (freshness == LocationFreshness.FRESH) {
+                        hasNewlyStoredFreshSample = true
+                        if (!isReplay) {
+                            BootCaptureRecovery.recordFreshCallback(context, repository, saved.id, channel)
+                        }
+                    }
                 }
-                if (saved != null && freshness == LocationFreshness.FRESH && !CaptureRecovery.isReplay(intent) && location.hasSpeed()) saved to location
+                if (saved != null && freshness == LocationFreshness.FRESH && !isReplay && location.hasSpeed()) saved to location
                 else null
             }
-            LifeJourneyProcessingWorker.enqueue(context)
+            if (hasNewlyStoredSample || isReplay) {
+                LifeJourneyProcessingWorker.enqueue(context)
+            }
             speedHints.forEach { (saved, location) ->
                     repository.insertTrackingEvent(TrackingEvent(
                         type = TrackingEventType.SPEED_HINT,
@@ -262,26 +287,31 @@ class PassiveLocationReceiver : BroadcastReceiver() {
                         LifeTrackingCoordinator.onMotionSuspected(context, "speed_mps=${location.speed}")
                     }
             }
-            if (!CaptureRecovery.isReplay(intent)) repository.recordCaptureDelivery(
+            if (!isReplay) repository.recordCaptureDelivery(
                 channel.name,
                 fresh = locations.any { receivedAt - it.time in -30_000L..2 * 60_000L },
                 deliveredAtUtcMillis = receivedAt,
             )
-            val recent = repository.freshSamplesBetween(receivedAt - 10 * 60_000L, receivedAt).takeLast(2)
-            if (!CaptureRecovery.isReplay(intent) && recent.size == 2 && recent.all { it.horizontalAccuracyMeters <= 100f }) {
-                val rawDistance = distanceMeters(recent[0], recent[1])
-                val allowance = minOf(
-                    50.0,
-                    kotlin.math.sqrt(
-                        recent[0].horizontalAccuracyMeters.toDouble().let { it * it } +
-                            recent[1].horizontalAccuracyMeters.toDouble().let { it * it },
-                    ),
-                )
-                if (rawDistance - allowance > 50.0) {
-                    LifeTrackingCoordinator.onMotionSuspected(context, "displacement_m=${rawDistance.toInt()}")
+            if (!isReplay && hasNewlyStoredFreshSample) {
+                val recent = repository.freshSamplesBetween(receivedAt - 10 * 60_000L, receivedAt + 30_000L).takeLast(2)
+                if (recent.size == 2) {
+                    val activeAnchor = repository.activeConfirmedStayAnchor()
+                    if (CapturePowerPolicy.shouldSuspectLocationDisplacement(
+                            previous = recent[0],
+                            current = recent[1],
+                            hasNewlyStoredFreshSample = true,
+                            activeConfirmedStayAnchor = activeAnchor,
+                        )
+                    ) {
+                        val rawDistance = distanceMeters(recent[0], recent[1])
+                        LifeTrackingCoordinator.onMotionSuspected(context, "displacement_m=${rawDistance.toInt()}")
+                    }
                 }
             }
-            if (!CaptureRecovery.isReplay(intent)) LifeTrackingCoordinator.recordLocationDelivery(context)
+            if (!isReplay) {
+                LifeTrackingCoordinator.recordLocationDelivery(context)
+                LifeTrackingCoordinator.syncPowerProfile(context)
+            }
 
 
             return true
@@ -448,6 +478,11 @@ private object LifeTrackingRuntimeStore {
     private const val KEY_FAILURE = "failure_code"
     private const val KEY_STAY_CONFIRMATION_PENDING = "stay_confirmation_pending"
     private const val KEY_MOTION = "last_motion"
+    private const val KEY_POWER_PROFILE = "power_profile"
+    private const val KEY_PRIMARY_SIGNATURE = "primary_location_signature"
+    private const val KEY_HEARTBEAT_SIGNATURE = "heartbeat_location_signature"
+    private const val KEY_ACTIVITY_HEARTBEAT_INTERVAL = "activity_heartbeat_interval"
+    private const val KEY_LAST_MOTION_SUSPECTED = "last_motion_suspected"
 
     private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
@@ -458,6 +493,11 @@ private object LifeTrackingRuntimeStore {
             .remove(KEY_LAST_ACTIVITY)
             .remove(KEY_STAY_CONFIRMATION_PENDING)
             .remove(KEY_MOTION)
+            .remove(KEY_POWER_PROFILE)
+            .remove(KEY_PRIMARY_SIGNATURE)
+            .remove(KEY_HEARTBEAT_SIGNATURE)
+            .remove(KEY_ACTIVITY_HEARTBEAT_INTERVAL)
+            .remove(KEY_LAST_MOTION_SUSPECTED)
             .apply()
     }
 
@@ -468,6 +508,9 @@ private object LifeTrackingRuntimeStore {
             .putBoolean(KEY_HEARTBEAT, false)
             .putBoolean(KEY_ACTIVITY, false)
             .remove(KEY_FAILURE)
+            .remove(KEY_PRIMARY_SIGNATURE)
+            .remove(KEY_HEARTBEAT_SIGNATURE)
+            .remove(KEY_ACTIVITY_HEARTBEAT_INTERVAL)
             .apply()
     }
 
@@ -478,6 +521,11 @@ private object LifeTrackingRuntimeStore {
             .putBoolean(KEY_HEARTBEAT, false)
             .putBoolean(KEY_ACTIVITY, false)
             .remove(KEY_FAILURE)
+            .remove(KEY_POWER_PROFILE)
+            .remove(KEY_PRIMARY_SIGNATURE)
+            .remove(KEY_HEARTBEAT_SIGNATURE)
+            .remove(KEY_ACTIVITY_HEARTBEAT_INTERVAL)
+            .remove(KEY_LAST_MOTION_SUSPECTED)
             .apply()
     }
 
@@ -555,6 +603,48 @@ private object LifeTrackingRuntimeStore {
         prefs(context).edit().putString(KEY_MOTION, motionType.name).apply()
     }
 
+    fun powerProfile(context: Context): CapturePowerProfile = runCatching {
+        CapturePowerProfile.valueOf(prefs(context).getString(KEY_POWER_PROFILE, CapturePowerProfile.NORMAL.name).orEmpty())
+    }.getOrDefault(CapturePowerProfile.NORMAL)
+
+    fun setPowerProfile(context: Context, profile: CapturePowerProfile) {
+        prefs(context).edit().putString(KEY_POWER_PROFILE, profile.name).apply()
+    }
+
+    fun primaryLocationSignature(context: Context): String? =
+        prefs(context).getString(KEY_PRIMARY_SIGNATURE, null)
+
+    fun setPrimaryLocationSignature(context: Context, signature: String?) {
+        val edit = prefs(context).edit()
+        if (signature == null) edit.remove(KEY_PRIMARY_SIGNATURE) else edit.putString(KEY_PRIMARY_SIGNATURE, signature)
+        edit.apply()
+    }
+
+    fun heartbeatLocationSignature(context: Context): String? =
+        prefs(context).getString(KEY_HEARTBEAT_SIGNATURE, null)
+
+    fun setHeartbeatLocationSignature(context: Context, signature: String?) {
+        val edit = prefs(context).edit()
+        if (signature == null) edit.remove(KEY_HEARTBEAT_SIGNATURE) else edit.putString(KEY_HEARTBEAT_SIGNATURE, signature)
+        edit.apply()
+    }
+
+    fun activityHeartbeatInterval(context: Context): Long =
+        prefs(context).getLong(KEY_ACTIVITY_HEARTBEAT_INTERVAL, 0L)
+
+    fun setActivityHeartbeatInterval(context: Context, intervalMillis: Long) {
+        val edit = prefs(context).edit()
+        if (intervalMillis <= 0L) edit.remove(KEY_ACTIVITY_HEARTBEAT_INTERVAL) else edit.putLong(KEY_ACTIVITY_HEARTBEAT_INTERVAL, intervalMillis)
+        edit.apply()
+    }
+
+    fun lastMotionSuspectedAt(context: Context): Long =
+        prefs(context).getLong(KEY_LAST_MOTION_SUSPECTED, 0L)
+
+    fun setLastMotionSuspectedAt(context: Context, utcMillis: Long) {
+        prefs(context).edit().putLong(KEY_LAST_MOTION_SUSPECTED, utcMillis).apply()
+    }
+
     fun state(context: Context, settings: LifeTrackingSettings): LifeTrackingRuntimeState {
         val values = prefs(context)
         val location = values.getBoolean(KEY_LOCATION, false)
@@ -593,7 +683,8 @@ private object LifeTrackingRuntimeStore {
     private fun isLocationStale(context: Context, values: android.content.SharedPreferences): Boolean {
         val last = values.getLong(KEY_LAST_LOCATION, 0L)
         val motion = lastMotion(context)
-        val threshold = if (motion == MotionType.STILL) 30 * 60_000L else 5 * 60_000L
+        val profile = powerProfile(context)
+        val threshold = CapturePowerPolicy.locationStaleThresholdMillis(motion, profile)
         return last <= 0L || System.currentTimeMillis() - last > threshold
     }
 }
@@ -611,6 +702,89 @@ object LifeTrackingCoordinator {
     const val ACTION_SYSTEM_LOCATION = "com.bugchecking.app.action.LIFE_SYSTEM_LOCATION"
     const val ACTION_ACTIVITY_HEARTBEAT = "com.bugchecking.app.action.LIFE_ACTIVITY_HEARTBEAT"
     private val policy = DefaultTrackingPolicyEngine()
+    private var osPowerObserverRegistered = false
+    private val osPowerReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val app = context.applicationContext
+            val pending = goAsync()
+            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                try {
+                    runCatching { onOsPowerStateChanged(app) }
+                } finally {
+                    pending.finish()
+                }
+            }
+        }
+    }
+
+    @Synchronized
+    fun registerOsPowerObserver(context: Context) {
+        if (osPowerObserverRegistered) return
+        val app = context.applicationContext
+        val filter = IntentFilter().apply {
+            addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+            addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                addAction(PowerManager.ACTION_DEVICE_LIGHT_IDLE_MODE_CHANGED)
+            }
+        }
+        ContextCompat.registerReceiver(app, osPowerReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        osPowerObserverRegistered = true
+    }
+
+    internal fun currentOsPowerSignals(context: Context): OsPowerSignals {
+        val pm = context.getSystemService(PowerManager::class.java) ?: return OsPowerSignals()
+        val deviceIdle = pm.isDeviceIdleMode
+        val lightDeviceIdle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.isDeviceLightIdleMode
+        } else {
+            false
+        }
+        val powerSave = pm.isPowerSaveMode
+        return OsPowerSignals(
+            deviceIdle = deviceIdle,
+            lightDeviceIdle = lightDeviceIdle,
+            powerSave = powerSave,
+        )
+    }
+
+    internal fun currentPowerProfile(context: Context): CapturePowerProfile =
+        LifeTrackingRuntimeStore.powerProfile(context)
+
+    fun onOsPowerStateChanged(context: Context) {
+        syncPowerProfile(context)
+    }
+
+    @Synchronized
+    fun syncPowerProfile(
+        context: Context,
+        forceLocation: Boolean = false,
+        forceActivityHeartbeat: Boolean = false,
+    ) {
+        val repository = LifeJourneyRepository(PassportDb.shared(context))
+        val settings = repository.settings()
+        if (settings.appMode != AppTrackingMode.LIFE_JOURNEY || !settings.passiveEnabled ||
+            settings.passivePausedUntilUtcMillis?.let { it > System.currentTimeMillis() } == true
+        ) return
+        val motion = LifeTrackingRuntimeStore.lastMotion(context)
+        val gmsTransitionHealthy = hasGoogleLocationServices(context) &&
+            hasActivityRecognition(context) &&
+            repository.isCaptureChannelHealthy("GMS_TRANSITION")
+        val gmsFusedHealthy = hasGoogleLocationServices(context) &&
+            repository.isCaptureChannelHealthy("GMS_FUSED")
+        val profile = CapturePowerPolicy.resolveProfile(
+            signals = currentOsPowerSignals(context),
+            motion = motion,
+            gmsTransitionHealthy = gmsTransitionHealthy,
+        )
+        LifeTrackingRuntimeStore.setPowerProfile(context, profile)
+        registerPrimaryLocation(context, motion, profile, gmsFusedHealthy = gmsFusedHealthy, force = forceLocation)
+        registerHeartbeatLocation(context, profile, gmsFusedHealthy = gmsFusedHealthy, force = forceLocation)
+        val hadActivityHeartbeat = LifeTrackingRuntimeStore.activityHeartbeatInterval(context) > 0L
+        if (gmsTransitionHealthy || forceActivityHeartbeat || hadActivityHeartbeat) {
+            registerActivityHeartbeat(context, profile, force = forceActivityHeartbeat)
+        }
+    }
 
     fun enablePassive(context: Context): Boolean {
         if (!hasForegroundLocation(context) || !hasActivityRecognition(context)) return false
@@ -652,10 +826,22 @@ object LifeTrackingCoordinator {
             (if (hasActivityRecognition(context)) 8 else 0) or (if (hasGoogleLocationServices(context)) 16 else 0)
         if (!CaptureRestoreGate.begin(settings, LifeTrackingRuntimeStore.state(context, settings).status == LifeTrackingRuntimeStatus.STALE, capabilityKey)) return
         try {
+        registerOsPowerObserver(context)
         LifeTrackingRuntimeStore.markRegistering(context)
         notifyStateChanged(context)
+        val motion = LifeTrackingRuntimeStore.lastMotion(context)
+        val repository = LifeJourneyRepository(PassportDb.shared(context))
+        val gmsTransitionHealthy = hasGoogleLocationServices(context) &&
+            hasActivityRecognition(context) &&
+            repository.isCaptureChannelHealthy("GMS_TRANSITION")
+        val profile = CapturePowerPolicy.resolveProfile(
+            signals = currentOsPowerSignals(context),
+            motion = motion,
+            gmsTransitionHealthy = gmsTransitionHealthy,
+        )
+        LifeTrackingRuntimeStore.setPowerProfile(context, profile)
         registerActivity(context)
-        registerPassiveLocation(context, LifeTrackingRuntimeStore.lastMotion(context))
+        registerPassiveLocation(context, motion, profile, force = true)
         LifeMotionSensorMonitor.start(context)
         LifeJourneyProcessingWorker.ensurePeriodicRecovery(context)
         LifeJourneyProcessingWorker.reconcileStayConfirmation(context)
@@ -692,21 +878,36 @@ object LifeTrackingCoordinator {
         } else motionType
         val previous = LifeTrackingRuntimeStore.lastMotion(context)
         LifeTrackingRuntimeStore.setLastMotion(context, effectiveMotion)
-        if (previous != effectiveMotion && LifeJourneyRepository(PassportDb.shared(context)).settings().passiveEnabled) {
-            registerPrimaryLocation(context, effectiveMotion)
+        if (LifeJourneyRepository(PassportDb.shared(context)).settings().passiveEnabled) {
+            syncPowerProfile(context, forceLocation = false, forceActivityHeartbeat = false)
+        }
+        if (previous != effectiveMotion) {
+            notifyStateChanged(context)
         }
     }
 
+    @Synchronized
     fun onMotionSuspected(context: Context, reason: String) {
         val repository = LifeJourneyRepository(PassportDb.shared(context))
+        val now = System.currentTimeMillis()
+        val settings = repository.settings()
+        if (settings.appMode != AppTrackingMode.LIFE_JOURNEY || !settings.passiveEnabled ||
+            settings.passivePausedUntilUtcMillis?.let { it > now } == true
+        ) return
+        val lastMotion = LifeTrackingRuntimeStore.lastMotion(context)
+        val lastSuspectedAt = LifeTrackingRuntimeStore.lastMotionSuspectedAt(context)
+        if (CapturePowerPolicy.shouldThrottleMotionSuspected(lastMotion, lastSuspectedAt, now)) {
+            return
+        }
+        LifeTrackingRuntimeStore.setLastMotionSuspectedAt(context, now)
         repository.insertTrackingEvent(TrackingEvent(
             type = TrackingEventType.MOTION_SUSPECTED,
-            utcMillis = System.currentTimeMillis(),
+            utcMillis = now,
             elapsedRealtimeNanos = SystemClock.elapsedRealtimeNanos(),
             reason = reason,
         ))
         LifeTrackingRuntimeStore.setLastMotion(context, MotionType.UNKNOWN)
-        registerPrimaryLocation(context, MotionType.UNKNOWN)
+        syncPowerProfile(context)
         requestBoundedActivitySample(context)
         scheduleHealthAudit(context)
         LifeJourneyProcessingWorker.enqueue(context)
@@ -768,7 +969,7 @@ object LifeTrackingCoordinator {
 
             repository.acceptCaptureSubscription("GMS_TRANSITION", generation)
             LifeTrackingRuntimeStore.setActivityRegistration(context, true)
-            registerActivityHeartbeat(context)
+            syncPowerProfile(context, forceActivityHeartbeat = true)
             if (LifeTrackingRuntimeStore.lastMotion(context) == MotionType.UNKNOWN) requestBoundedActivitySample(context)
             notifyStateChanged(context)
 
@@ -779,6 +980,7 @@ object LifeTrackingCoordinator {
 
             repository.failCaptureSubscription("GMS_TRANSITION", generation, error.javaClass.simpleName)
             LifeTrackingRuntimeStore.setActivityRegistration(context, false, error.javaClass.simpleName)
+            syncPowerProfile(context)
             notifyStateChanged(context)
 
             }
@@ -786,20 +988,28 @@ object LifeTrackingCoordinator {
     }
 
     @SuppressLint("MissingPermission")
-    private fun registerActivityHeartbeat(context: Context) {
+    private fun registerActivityHeartbeat(
+        context: Context,
+        profile: CapturePowerProfile = LifeTrackingRuntimeStore.powerProfile(context),
+        force: Boolean = false,
+    ) {
         if (!hasGoogleLocationServices(context) || !hasActivityRecognition(context)) return
+        val intervalMillis = CapturePowerPolicy.activityHeartbeatIntervalMillis(profile)
+        val previousInterval = LifeTrackingRuntimeStore.activityHeartbeatInterval(context)
+        if (!CapturePowerPolicy.shouldReregisterActivityHeartbeat(previousInterval, intervalMillis, force)) return
         val repository = LifeJourneyRepository(PassportDb.shared(context))
         val generation = repository.beginCaptureSubscription(
             "GMS_ACTIVITY_HEARTBEAT",
-            System.currentTimeMillis() + 6 * 60_000L,
+            System.currentTimeMillis() + maxOf(6 * 60_000L, intervalMillis * 2),
             currentBootSessionId(),
         )
         ActivityRecognition.getClient(context).requestActivityUpdates(
-            2 * 60_000L,
+            intervalMillis,
             activityHeartbeatPendingIntent(context),
         ).addOnSuccessListener {
             CaptureRecovery.control(context) {
 
+            LifeTrackingRuntimeStore.setActivityHeartbeatInterval(context, intervalMillis)
             repository.acceptCaptureSubscription("GMS_ACTIVITY_HEARTBEAT", generation)
 
             }
@@ -807,6 +1017,7 @@ object LifeTrackingCoordinator {
             CaptureRecovery.control(context) {
                 CaptureRestoreGate.failed()
 
+            LifeTrackingRuntimeStore.setActivityHeartbeatInterval(context, 0L)
             repository.failCaptureSubscription("GMS_ACTIVITY_HEARTBEAT", generation, error.javaClass.simpleName)
 
             }
@@ -844,35 +1055,69 @@ object LifeTrackingCoordinator {
     }
 
     @SuppressLint("MissingPermission")
-    private fun registerPassiveLocation(context: Context, motionType: MotionType) {
+    private fun registerPassiveLocation(
+        context: Context,
+        motionType: MotionType,
+        profile: CapturePowerProfile = LifeTrackingRuntimeStore.powerProfile(context),
+        force: Boolean = false,
+    ) {
         if (!hasForegroundLocation(context)) {
             LifeTrackingRuntimeStore.setLocationRegistration(context, primary = false, heartbeat = false, "location_permission")
             notifyStateChanged(context)
             return
         }
-        registerPrimaryLocation(context, motionType)
-        registerHeartbeatLocation(context)
+        val gmsFusedHealthy = hasGoogleLocationServices(context) &&
+            LifeJourneyRepository(PassportDb.shared(context)).isCaptureChannelHealthy("GMS_FUSED")
+        registerPrimaryLocation(context, motionType, profile, gmsFusedHealthy = gmsFusedHealthy, force = force)
+        registerHeartbeatLocation(context, profile, gmsFusedHealthy = gmsFusedHealthy, force = force)
     }
 
     @SuppressLint("MissingPermission")
-    private fun registerPrimaryLocation(context: Context, motionType: MotionType) {
+    private fun registerPrimaryLocation(
+        context: Context,
+        motionType: MotionType,
+        profile: CapturePowerProfile = LifeTrackingRuntimeStore.powerProfile(context),
+        gmsFusedHealthy: Boolean? = null,
+        force: Boolean = false,
+    ) {
         if (!hasForegroundLocation(context)) return
         val capability = LocationCapability(true, hasPreciseLocation(context), hasBackgroundLocation(context), "passive")
-        val sampling = policy.policy(RecordingMode.PASSIVE, motionType, capability)
-        val systemRegistered = registerSystemPrimaryLocation(context, sampling)
-        if (hasGoogleLocationServices(context)) {
-            val repository = LifeJourneyRepository(PassportDb.shared(context))
+        val baseSampling = policy.policy(RecordingMode.PASSIVE, motionType, capability)
+        val repository = LifeJourneyRepository(PassportDb.shared(context))
+        val gmsAvailable = hasGoogleLocationServices(context)
+        val effectiveGmsFusedHealthy = gmsAvailable && (gmsFusedHealthy ?: repository.isCaptureChannelHealthy("GMS_FUSED"))
+        val plan = CapturePowerPolicy.primaryLocationPlan(baseSampling, motionType, profile, effectiveGmsFusedHealthy)
+        val signature = CapturePowerPolicy.locationSubscriptionSignature(motionType, profile, plan)
+        if (!CapturePowerPolicy.shouldReregisterPrimaryLocation(
+                previousSignature = LifeTrackingRuntimeStore.primaryLocationSignature(context),
+                nextSignature = signature,
+                force = force,
+            )
+        ) {
+            return
+        }
+        LifeTrackingRuntimeStore.setPrimaryLocationSignature(context, signature.encode())
+        val systemRegistered = registerSystemPrimaryLocation(context, plan)
+        if (gmsAvailable) {
+            val deadlineMillis = when {
+                plan.lowPower -> CapturePowerPolicy.LOW_POWER_STILL_STALE_THRESHOLD_MILLIS
+                motionType == MotionType.STILL -> 30 * 60_000L
+                else -> 5 * 60_000L
+            }
             val generation = repository.beginCaptureSubscription(
                 "GMS_FUSED",
-                System.currentTimeMillis() + if (motionType == MotionType.STILL) 30 * 60_000L else 5 * 60_000L,
+                System.currentTimeMillis() + deadlineMillis,
                 currentBootSessionId(),
             )
-            val priority = if (sampling.highAccuracy) Priority.PRIORITY_HIGH_ACCURACY
-            else Priority.PRIORITY_BALANCED_POWER_ACCURACY
-            val request = LocationRequest.Builder(priority, sampling.intervalMillis)
-                .setMinUpdateIntervalMillis(sampling.minIntervalMillis)
-                .setMinUpdateDistanceMeters(sampling.minDistanceMeters)
-                .setMaxUpdateDelayMillis(if (motionType == MotionType.STILL) 15 * 60_000L else 2 * 60_000L)
+            val priority = when {
+                plan.lowPower -> Priority.PRIORITY_LOW_POWER
+                plan.sampling.highAccuracy -> Priority.PRIORITY_HIGH_ACCURACY
+                else -> Priority.PRIORITY_BALANCED_POWER_ACCURACY
+            }
+            val request = LocationRequest.Builder(priority, plan.sampling.intervalMillis)
+                .setMinUpdateIntervalMillis(plan.sampling.minIntervalMillis)
+                .setMinUpdateDistanceMeters(plan.sampling.minDistanceMeters)
+                .setMaxUpdateDelayMillis(plan.maxUpdateDelayMillis)
                 .build()
             LocationServices.getFusedLocationProviderClient(context)
                 .requestLocationUpdates(request, passiveLocationPendingIntent(context))
@@ -889,11 +1134,17 @@ object LifeTrackingCoordinator {
             CaptureRecovery.control(context) {
                 CaptureRestoreGate.failed()
 
+                    LifeTrackingRuntimeStore.setPrimaryLocationSignature(context, null)
                     repository.failCaptureSubscription("GMS_FUSED", generation, error.javaClass.simpleName)
+                    val fallbackRegistered = if (!plan.includeRedundantSystemProviders) {
+                        registerSystemPrimaryLocation(context, plan.copy(includeRedundantSystemProviders = true))
+                    } else {
+                        systemRegistered
+                    }
                     LifeTrackingRuntimeStore.setPrimaryLocationRegistration(
                         context,
-                        systemRegistered,
-                        if (systemRegistered) null else error.javaClass.simpleName,
+                        fallbackRegistered,
+                        if (fallbackRegistered) null else error.javaClass.simpleName,
                     )
 
             }
@@ -903,20 +1154,31 @@ object LifeTrackingCoordinator {
     }
 
     @SuppressLint("MissingPermission")
-    private fun registerSystemPrimaryLocation(context: Context, sampling: SamplingPolicy): Boolean {
+    private fun registerSystemPrimaryLocation(context: Context, plan: PrimaryLocationPlan): Boolean {
         val manager = context.getSystemService(LocationManager::class.java)
+        val sampling = plan.sampling
+        if (!plan.includeRedundantSystemProviders) {
+            runCatching { manager.removeUpdates(systemLocationPendingIntent(context)) }
+        }
         val providers = buildList {
             add(LocationManager.PASSIVE_PROVIDER)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) add(LocationManager.FUSED_PROVIDER)
-            add(LocationManager.NETWORK_PROVIDER)
-            if (sampling.highAccuracy) add(LocationManager.GPS_PROVIDER)
+            if (plan.includeRedundantSystemProviders) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) add(LocationManager.FUSED_PROVIDER)
+                add(LocationManager.NETWORK_PROVIDER)
+                if (sampling.highAccuracy) add(LocationManager.GPS_PROVIDER)
+            }
         }.distinct()
         val repository = LifeJourneyRepository(PassportDb.shared(context))
         val registered = providers.map { provider ->
             val channel = systemChannel(provider).name
+            val deadlineMillis = when {
+                plan.lowPower -> CapturePowerPolicy.LOW_POWER_STILL_STALE_THRESHOLD_MILLIS
+                sampling.highAccuracy -> 5 * 60_000L
+                else -> 30 * 60_000L
+            }
             val generation = repository.beginCaptureSubscription(
                 channel,
-                System.currentTimeMillis() + if (sampling.highAccuracy) 5 * 60_000L else 30 * 60_000L,
+                System.currentTimeMillis() + deadlineMillis,
                 currentBootSessionId(),
             )
             val success = runCatching {
@@ -948,15 +1210,37 @@ object LifeTrackingCoordinator {
     }
 
     @SuppressLint("MissingPermission")
-    private fun registerHeartbeatLocation(context: Context) {
+    private fun registerHeartbeatLocation(
+        context: Context,
+        profile: CapturePowerProfile = LifeTrackingRuntimeStore.powerProfile(context),
+        gmsFusedHealthy: Boolean? = null,
+        force: Boolean = false,
+    ) {
+        if (!hasForegroundLocation(context)) return
         val capability = LocationCapability(true, hasPreciseLocation(context), hasBackgroundLocation(context), "heartbeat")
-        val sampling = policy.policy(RecordingMode.PASSIVE, MotionType.STILL, capability)
-        val systemRegistered = registerSystemHeartbeatLocation(context, sampling)
-        if (hasGoogleLocationServices(context)) {
-            val request = LocationRequest.Builder(Priority.PRIORITY_BALANCED_POWER_ACCURACY, sampling.intervalMillis)
-                .setMinUpdateIntervalMillis(sampling.minIntervalMillis)
+        val baseStillSampling = policy.policy(RecordingMode.PASSIVE, MotionType.STILL, capability)
+        val repository = LifeJourneyRepository(PassportDb.shared(context))
+        val gmsAvailable = hasGoogleLocationServices(context)
+        val effectiveGmsFusedHealthy = gmsAvailable && (gmsFusedHealthy ?: repository.isCaptureChannelHealthy("GMS_FUSED"))
+        val plan = CapturePowerPolicy.heartbeatLocationPlan(baseStillSampling, profile, effectiveGmsFusedHealthy)
+        val signature = CapturePowerPolicy.heartbeatSubscriptionSignature(profile, plan)
+        if (!CapturePowerPolicy.shouldReregisterHeartbeatLocation(
+                previousSignature = LifeTrackingRuntimeStore.heartbeatLocationSignature(context),
+                nextSignature = signature,
+                force = force,
+            )
+        ) {
+            return
+        }
+        LifeTrackingRuntimeStore.setHeartbeatLocationSignature(context, signature.encode())
+        val systemRegistered = registerSystemHeartbeatLocation(context, plan)
+        if (gmsAvailable) {
+            val priority = if (plan.lowPower) Priority.PRIORITY_LOW_POWER
+            else Priority.PRIORITY_BALANCED_POWER_ACCURACY
+            val request = LocationRequest.Builder(priority, plan.intervalMillis)
+                .setMinUpdateIntervalMillis(plan.minIntervalMillis)
                 .setMinUpdateDistanceMeters(0f)
-                .setMaxUpdateDelayMillis(30 * 60_000L)
+                .setMaxUpdateDelayMillis(plan.maxUpdateDelayMillis)
                 .build()
             LocationServices.getFusedLocationProviderClient(context)
                 .requestLocationUpdates(request, heartbeatLocationPendingIntent(context))
@@ -972,10 +1256,16 @@ object LifeTrackingCoordinator {
             CaptureRecovery.control(context) {
                 CaptureRestoreGate.failed()
 
+                    LifeTrackingRuntimeStore.setHeartbeatLocationSignature(context, null)
+                    val fallbackRegistered = if (!plan.includeRedundantSystemProviders) {
+                        registerSystemHeartbeatLocation(context, plan.copy(includeRedundantSystemProviders = true))
+                    } else {
+                        systemRegistered
+                    }
                     LifeTrackingRuntimeStore.setHeartbeatRegistration(
                         context,
-                        systemRegistered,
-                        if (systemRegistered) null else error.javaClass.simpleName,
+                        fallbackRegistered,
+                        if (fallbackRegistered) null else error.javaClass.simpleName,
                     )
 
             }
@@ -985,19 +1275,24 @@ object LifeTrackingCoordinator {
     }
 
     @SuppressLint("MissingPermission")
-    private fun registerSystemHeartbeatLocation(context: Context, sampling: SamplingPolicy): Boolean {
+    private fun registerSystemHeartbeatLocation(context: Context, plan: HeartbeatLocationPlan): Boolean {
         val manager = context.getSystemService(LocationManager::class.java)
+        if (!plan.includeRedundantSystemProviders) {
+            runCatching { manager.removeUpdates(systemLocationPendingIntent(context)) }
+        }
         val providers = buildList {
             add(LocationManager.PASSIVE_PROVIDER)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) add(LocationManager.FUSED_PROVIDER)
-            add(LocationManager.NETWORK_PROVIDER)
+            if (plan.includeRedundantSystemProviders) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) add(LocationManager.FUSED_PROVIDER)
+                add(LocationManager.NETWORK_PROVIDER)
+            }
         }.distinct()
         val registered = providers.map { provider ->
             runCatching {
                 if (provider != LocationManager.PASSIVE_PROVIDER && !manager.isProviderEnabled(provider)) return@runCatching false
                 manager.requestLocationUpdates(
                     provider,
-                    sampling.intervalMillis,
+                    plan.intervalMillis,
                     0f,
                     systemLocationPendingIntent(context),
                 )
@@ -1217,7 +1512,13 @@ class LifeTrackingHealthWorker(
             Log.i(BootCaptureRecovery.LOG_TAG, "$boot worker_enter attempt=$runAttemptCount")
             return withContext(Dispatchers.IO) { restoreAfterBoot(boot) }
         }
-        if (LifeTrackingCoordinator.runtimeState(applicationContext).status == LifeTrackingRuntimeStatus.STALE) {
+        val previousProfile = LifeTrackingCoordinator.currentPowerProfile(applicationContext)
+        LifeTrackingCoordinator.syncPowerProfile(applicationContext)
+        val exitedLowPowerJustNow = previousProfile == CapturePowerProfile.OS_LOW_POWER &&
+            LifeTrackingCoordinator.currentPowerProfile(applicationContext) == CapturePowerProfile.NORMAL
+        if (!exitedLowPowerJustNow &&
+            LifeTrackingCoordinator.runtimeState(applicationContext).status == LifeTrackingRuntimeStatus.STALE
+        ) {
             LifeJourneyRepository(PassportDb.shared(applicationContext)).insertTrackingEvent(TrackingEvent(
                 type = TrackingEventType.SUBSCRIPTION_STALE,
                 utcMillis = System.currentTimeMillis(),
