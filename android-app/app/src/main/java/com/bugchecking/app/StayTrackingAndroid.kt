@@ -152,9 +152,27 @@ internal object StayDetectionProcessor {
             it.isValid() && !it.isMock && it.horizontalAccuracyMeters <= config.maxEvidenceAccuracyMeters
         }
         val newBootBoundary = if (anchor != null && newest != null) movementBootBoundary(anchor, newest) else null
+        val retainedContextStart = (now - CONFIRMED_CONTEXT_MILLIS).coerceAtLeast(0)
+        val candidateSamplesSinceAnchor = if (
+            active?.state == StayDetectionState.CANDIDATE_STAY &&
+            anchor != null &&
+            newBootBoundary == null &&
+            anchor.utcMillis in retainedContextStart until liveStart
+        ) {
+            repository.freshSamplesBetween(anchor.utcMillis, now)
+        } else {
+            emptyList()
+        }
         val handedOff = active?.takeIf {
-            it.state == StayDetectionState.CANDIDATE_STAY &&
-                (anchor == null || anchor.utcMillis < liveStart || newBootBoundary != null)
+            shouldHandOffStaleCandidate(
+                active = it,
+                anchor = anchor,
+                liveStartUtcMillis = liveStart,
+                oldestRetainedContextUtcMillis = retainedContextStart,
+                newBootBoundaryUtcMillis = newBootBoundary,
+                samplesSinceAnchor = candidateSamplesSinceAnchor,
+                config = config,
+            )
         }
         val candidateStart = maxOf(liveStart, newBootBoundary ?: liveStart)
         if (handedOff != null) {
@@ -163,12 +181,17 @@ internal object StayDetectionProcessor {
 
         val online = active.takeUnless { handedOff != null }
         val start = when (online?.state) {
-            StayDetectionState.CONFIRMED_STAY -> (now - CONFIRMED_CONTEXT_MILLIS).coerceAtLeast(0)
+            StayDetectionState.CONFIRMED_STAY -> retainedContextStart
+            StayDetectionState.CANDIDATE_STAY -> minOf(liveStart, anchor?.utcMillis ?: liveStart).coerceAtLeast(retainedContextStart)
             null -> if (handedOff != null) candidateStart else
                 maxOf(liveStart, (repository.historicalCandidateCutoff() ?: -1L) + 1L)
             else -> liveStart
         }
-        val samples = if (start == liveStart) recent else repository.freshSamplesBetween(start, now)
+        val samples = when {
+            start == liveStart -> recent
+            candidateSamplesSinceAnchor.isNotEmpty() && start == anchor?.utcMillis -> candidateSamplesSinceAnchor
+            else -> repository.freshSamplesBetween(start, now)
+        }
         val lastInside = online?.lastInsideSampleId?.let(repository::locationSample)
         val observations = repository.observationsBetween(start, now)
         val geofenceEvents = repository.trackingEventsBetween(
@@ -197,16 +220,7 @@ internal object StayDetectionProcessor {
             dismissedAnchorSampleIds = repository.dismissedAnchorSampleIds(),
         )
         val detector = DefaultOnlineStayDetector()
-        val first = detector.evaluate(snapshot, checkpoint, clock)
-        // Both fixes may arrive in one batch while the application was stopped.
-        val candidate = first.upserts.singleOrNull()?.takeIf { online == null }
-        val confirmation = candidate?.let {
-            detector.evaluate(snapshot.copy(active = it), null, clock)
-                .takeIf { next -> next.upserts.singleOrNull()?.state == StayDetectionState.CONFIRMED_STAY }
-        }
-        val evaluation = if (confirmation == null) first else confirmation.copy(
-            transitions = first.transitions + confirmation.transitions,
-        )
+        val evaluation = evaluateOnlineStayWithFollowUp(detector, snapshot, checkpoint, clock)
         repository.applyStayEvaluation(evaluation, now, elapsed)
         val next = evaluation.upserts.lastOrNull() ?: online
         repository.saveDetectorCheckpoint(DetectorCheckpoint(

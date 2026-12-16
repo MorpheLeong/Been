@@ -570,6 +570,65 @@ internal fun hasPreciseStayContinuation(
 }
 
 /**
+ * Decides whether a CANDIDATE_STAY whose anchor predates the live 30-minute window should be
+ * handed off to historical derivation. If the user is still at that same anchor with confirming
+ * fixes and no corroborated departure in the same boot session, keep the candidate online so it
+ * can be promoted to CONFIRMED_STAY instead of being cut off at [liveStartUtcMillis].
+ */
+internal fun shouldHandOffStaleCandidate(
+    active: StayDetection?,
+    anchor: LocationSample?,
+    liveStartUtcMillis: Long,
+    oldestRetainedContextUtcMillis: Long,
+    newBootBoundaryUtcMillis: Long?,
+    samplesSinceAnchor: List<LocationSample>,
+    config: StayDetectionConfig = StayDetectionConfig(),
+): Boolean {
+    if (active == null || active.state != StayDetectionState.CANDIDATE_STAY) return false
+    if (anchor == null || newBootBoundaryUtcMillis != null) return true
+    if (anchor.utcMillis >= liveStartUtcMillis) return false
+    if (anchor.utcMillis < oldestRetainedContextUtcMillis) return true
+    val evidence = (samplesSinceAnchor + anchor).distinctBy(LocationSample::id)
+        .filter { it.utcMillis >= anchor.utcMillis }
+    val stillConfirmableInPlace = findStayDeparture(anchor, evidence, config) == null &&
+        confirmingStayFix(anchor, evidence, config) != null
+    return !stillConfirmableInPlace
+}
+
+/**
+ * Runs [DefaultOnlineStayDetector.evaluate] and, when the pass creates a brand-new CANDIDATE_STAY
+ * (whether from idle, after a prior stay completed, or after a prior candidate was withdrawn),
+ * immediately runs a follow-up confirmation pass against the same snapshot. This prevents a
+ * delayed departure from leaving a newly created candidate unconfirmed when confirming fixes are
+ * already persisted in the snapshot.
+ */
+internal fun evaluateOnlineStayWithFollowUp(
+    detector: DefaultOnlineStayDetector,
+    snapshot: StayDetectionSnapshot,
+    checkpoint: DetectorCheckpoint?,
+    clock: StayClock,
+): StayDetectionEvaluation {
+    val first = detector.evaluate(snapshot, checkpoint, clock)
+    val createdCandidate = first.upserts.lastOrNull()?.takeIf {
+        it.state == StayDetectionState.CANDIDATE_STAY && it.id != snapshot.active?.id
+    } ?: return first
+    val followUp = detector.evaluate(snapshot.copy(active = createdCandidate), null, clock)
+    val confirmed = followUp.upserts.singleOrNull()?.takeIf {
+        it.id == createdCandidate.id && it.state == StayDetectionState.CONFIRMED_STAY
+    } ?: return first
+    val advanced = detector.evaluate(snapshot.copy(active = confirmed), null, clock)
+    val finalConfirmed = advanced.upserts.singleOrNull()?.takeIf {
+        it.id == confirmed.id && it.state == StayDetectionState.CONFIRMED_STAY && advanced.transitions.isEmpty()
+    } ?: confirmed
+    return StayDetectionEvaluation(
+        upserts = first.upserts.filterNot { it.id == createdCandidate.id } + finalConfirmed,
+        deleteIds = first.deleteIds + followUp.deleteIds,
+        transitions = first.transitions + followUp.transitions,
+        needsLocationEvidence = advanced.needsLocationEvidence,
+    )
+}
+
+/**
  * Endpoint evidence is a lower bound on spatial change, not proof of a route or duration.
  * It has a different purpose from stay anchoring: uncertainty is deducted in full.
  */

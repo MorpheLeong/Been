@@ -517,4 +517,176 @@ class StayDetectorTest {
         assertEquals(recovered.id, candidate.anchorSampleId)
         assertEquals(StayDetectionState.CANDIDATE_STAY, candidate.state)
     }
+
+    @Test fun delayedDepartureFollowUpConfirmsNewStayAndAdvancesLastInside() {
+        // Stay A is anchored ~126m away (acc=81.4m), followed by >70m of stationary coarse fixes
+        // (acc=100m), then a single ~267m outlier triggers outward_progress on Stay A.
+        // The newly created Stay B must be confirmed immediately in the same evaluation
+        // so it is never left as a stale CANDIDATE_STAY and handed off/dropped 1s later.
+        val detector = DefaultOnlineStayDetector()
+        val a0 = sample(10, 0, lat = 31.23040, lon = 121.47370, accuracy = 81.4f).copy(provider = "fused")
+        val aInside = sample(11, 8, lat = 31.23129, lon = 121.47370, accuracy = 15f).copy(provider = "network")
+        val confirmedA = detector.evaluate(
+            StayDetectionSnapshot(candidate(a0), listOf(a0, aInside)),
+            null,
+            clock(8),
+        ).upserts.single()
+        assertEquals(StayDetectionState.CONFIRMED_STAY, confirmedA.state)
+
+        val cluster1 = sample(12, 22, lat = 31.23153, lon = 121.47358, accuracy = 100f).copy(provider = "fused")
+        val cluster2 = sample(13, 40, lat = 31.23153, lon = 121.47358, accuracy = 100f).copy(provider = "fused")
+        val cluster3 = sample(14, 78, lat = 31.23153, lon = 121.47358, accuracy = 100f).copy(provider = "fused")
+        val cluster4 = sample(15, 94, lat = 31.23137, lon = 121.47376, accuracy = 40f).copy(provider = "network")
+        val outlier = sample(16, 99, lat = 31.23393, lon = 121.47358, accuracy = 26.4f).copy(provider = "fused")
+
+        val evaluation = evaluateOnlineStayWithFollowUp(
+            detector = detector,
+            snapshot = StayDetectionSnapshot(
+                active = confirmedA,
+                freshSamples = listOf(a0, aInside, cluster1, cluster2, cluster3, cluster4, outlier),
+            ),
+            checkpoint = null,
+            clock = clock(100),
+        )
+
+        val completedA = evaluation.upserts.first { it.id == confirmedA.id }
+        val confirmedB = evaluation.upserts.first { it.id == "stay-anchor-12" }
+        assertEquals(StayDetectionState.COMPLETED_STAY, completedA.state)
+        assertEquals(aInside.utcMillis, completedA.completedAtUtcMillis)
+        assertEquals(StayDetectionState.CONFIRMED_STAY, confirmedB.state)
+        assertEquals(cluster1.utcMillis, confirmedB.startedAtUtcMillis)
+        assertEquals(cluster4.id, confirmedB.lastInsideSampleId)
+        assertEquals(cluster4.utcMillis, confirmedB.lastInsideUtcMillis)
+        assertTrue(evaluation.transitions.any { it.type == TrackingEventType.STAY_COMPLETED && it.stayId == confirmedA.id })
+        assertTrue(evaluation.transitions.any { it.type == TrackingEventType.CANDIDATE_CREATED && it.stayId == confirmedB.id })
+        assertTrue(evaluation.transitions.any { it.type == TrackingEventType.STAY_CONFIRMED_AUTOMATIC && it.stayId == confirmedB.id })
+    }
+
+    @Test fun withdrawnCandidateFollowUpConfirmsReplacementWhilePreservingDeletion() {
+        val detector = DefaultOnlineStayDetector()
+        val oldAnchor = sample(1, 0, lat = 31.2304, lon = 121.4737)
+        val oldCandidate = candidate(oldAnchor)
+        val newAnchor = sample(2, 5, lat = 31.2404, lon = 121.4737)
+        val newConfirm = sample(3, 12, lat = 31.24042, lon = 121.4737)
+
+        val evaluation = evaluateOnlineStayWithFollowUp(
+            detector = detector,
+            snapshot = StayDetectionSnapshot(oldCandidate, listOf(oldAnchor, newAnchor, newConfirm)),
+            checkpoint = null,
+            clock = clock(12),
+        )
+
+        assertTrue(oldCandidate.id in evaluation.deleteIds)
+        val replacement = evaluation.upserts.single()
+        assertEquals("stay-anchor-2", replacement.id)
+        assertEquals(StayDetectionState.CONFIRMED_STAY, replacement.state)
+        assertTrue(evaluation.transitions.any { it.type == TrackingEventType.CANDIDATE_WITHDRAWN && it.stayId == oldCandidate.id })
+        assertTrue(evaluation.transitions.any { it.type == TrackingEventType.STAY_CONFIRMED_AUTOMATIC && it.stayId == replacement.id })
+    }
+
+    @Test fun staleCandidateWithConfirmingFixesAndNoDepartureStaysOnlineInsteadOfHandingOff() {
+        val anchor = sample(1, 0, lat = 31.2304, lon = 121.4737, accuracy = 40f)
+        val confirm = sample(2, 15, lat = 31.23045, lon = 121.4737, accuracy = 40f)
+        val latest = sample(3, 55, lat = 31.23042, lon = 121.4737, accuracy = 40f)
+        val now = baseUtc + 60 * 60_000L
+        assertFalse(
+            shouldHandOffStaleCandidate(
+                active = candidate(anchor),
+                anchor = anchor,
+                liveStartUtcMillis = now - 30 * 60_000L,
+                oldestRetainedContextUtcMillis = now - 2 * 24 * 60 * 60_000L,
+                newBootBoundaryUtcMillis = null,
+                samplesSinceAnchor = listOf(anchor, confirm, latest),
+            ),
+        )
+    }
+
+    @Test fun staleCandidateWithDepartureHandsOffToHistoricalDerivation() {
+        val anchor = sample(1, 0, lat = 31.2304, lon = 121.4737)
+        val inside = sample(2, 6, lat = 31.2304, lon = 121.4737)
+        val away1 = sample(3, 9, lat = 31.2404, lon = 121.4737)
+        val away2 = sample(4, 11, lat = 31.2404, lon = 121.4737)
+        val current = sample(5, 70, lat = 31.2604, lon = 121.4737)
+        val now = baseUtc + 70 * 60_000L
+        assertTrue(
+            shouldHandOffStaleCandidate(
+                active = candidate(anchor),
+                anchor = anchor,
+                liveStartUtcMillis = now - 30 * 60_000L,
+                oldestRetainedContextUtcMillis = now - 2 * 24 * 60 * 60_000L,
+                newBootBoundaryUtcMillis = null,
+                samplesSinceAnchor = listOf(anchor, inside, away1, away2, current),
+            ),
+        )
+    }
+
+    @Test fun staleCandidateAcrossRebootOrWithoutConfirmingFixHandsOff() {
+        val anchor = sample(1, 0, lat = 31.2304, lon = 121.4737)
+        val confirm = sample(2, 10, lat = 31.2304, lon = 121.4737)
+        val now = baseUtc + 60 * 60_000L
+        // Reboot boundary forces handoff even when co-located.
+        assertTrue(
+            shouldHandOffStaleCandidate(
+                active = candidate(anchor),
+                anchor = anchor,
+                liveStartUtcMillis = now - 30 * 60_000L,
+                oldestRetainedContextUtcMillis = now - 2 * 24 * 60 * 60_000L,
+                newBootBoundaryUtcMillis = baseUtc + 20 * 60_000L,
+                samplesSinceAnchor = listOf(anchor, confirm),
+            ),
+        )
+        // Unconfirmed single fix older than 30m hands off.
+        assertTrue(
+            shouldHandOffStaleCandidate(
+                active = candidate(anchor),
+                anchor = anchor,
+                liveStartUtcMillis = now - 30 * 60_000L,
+                oldestRetainedContextUtcMillis = now - 2 * 24 * 60 * 60_000L,
+                newBootBoundaryUtcMillis = null,
+                samplesSinceAnchor = listOf(anchor),
+            ),
+        )
+        // Missing anchor or anchor older than retained context hands off.
+        assertTrue(
+            shouldHandOffStaleCandidate(
+                active = candidate(anchor),
+                anchor = null,
+                liveStartUtcMillis = now - 30 * 60_000L,
+                oldestRetainedContextUtcMillis = now - 2 * 24 * 60 * 60_000L,
+                newBootBoundaryUtcMillis = null,
+                samplesSinceAnchor = emptyList(),
+            ),
+        )
+        assertTrue(
+            shouldHandOffStaleCandidate(
+                active = candidate(anchor),
+                anchor = anchor,
+                liveStartUtcMillis = now - 30 * 60_000L,
+                oldestRetainedContextUtcMillis = anchor.utcMillis + 1L,
+                newBootBoundaryUtcMillis = null,
+                samplesSinceAnchor = listOf(anchor, confirm),
+            ),
+        )
+        // Fresh candidate or already-confirmed stay never hands off.
+        assertFalse(
+            shouldHandOffStaleCandidate(
+                active = candidate(anchor),
+                anchor = anchor,
+                liveStartUtcMillis = anchor.utcMillis,
+                oldestRetainedContextUtcMillis = anchor.utcMillis - 60_000L,
+                newBootBoundaryUtcMillis = null,
+                samplesSinceAnchor = listOf(anchor),
+            ),
+        )
+        assertFalse(
+            shouldHandOffStaleCandidate(
+                active = candidate(anchor).copy(state = StayDetectionState.CONFIRMED_STAY),
+                anchor = anchor,
+                liveStartUtcMillis = now - 30 * 60_000L,
+                oldestRetainedContextUtcMillis = now - 2 * 24 * 60 * 60_000L,
+                newBootBoundaryUtcMillis = null,
+                samplesSinceAnchor = listOf(anchor),
+            ),
+        )
+    }
 }
