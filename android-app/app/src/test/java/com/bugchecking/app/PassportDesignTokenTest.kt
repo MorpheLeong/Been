@@ -49,7 +49,10 @@ class PassportDesignTokenTest {
         assertEquals(16.dp, shapes.fieldCornerRadius)
         assertEquals(24.dp, shapes.buttonCornerRadius)
         assertEquals(29.7.dp, shapes.floatingNavigationCornerRadius)
-        assertEquals(shapes.full, shapes.navigationSelectionShape)
+        assertEquals(25.7.dp, shapes.navigationSelectionCornerRadius)
+        assertEquals(12.dp, PassportShapeTokens(screenCornerRadius = 0.dp).navigationSelectionCornerRadius)
+        assertEquals(12.dp, PassportShapeTokens(screenCornerRadius = 24.dp).navigationSelectionCornerRadius)
+        assertEquals(28.dp, PassportShapeTokens(screenCornerRadius = 64.dp).navigationSelectionCornerRadius)
     }
 
     @Test
@@ -66,6 +69,9 @@ class PassportDesignTokenTest {
         val components = PassportComponentTokens()
 
         assertEquals(64.dp, components.compactNavigationHeight)
+        assertEquals(56.dp, components.compactFabSize)
+        assertEquals(0.dp, components.compactFabDefaultElevation)
+        assertEquals(2.dp, components.compactFabPressedElevation)
         assertEquals(16.dp, components.floatingHorizontalInset)
         assertEquals(4.dp, components.compactNavigationContentPadding)
         assertEquals(56.dp, components.compactNavigationItemHeight)

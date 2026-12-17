@@ -786,6 +786,7 @@ private fun PassportApp(
                         Tab.Me -> "添加"
                     },
                     navigationPosition = navigationPosition,
+                    edgeToEdgeContent = true,
                 ) { topContentPadding ->
                     HorizontalPager(
                         state = primaryPagerState,
@@ -793,50 +794,57 @@ private fun PassportApp(
                         beyondViewportPageCount = 1,
                         modifier = Modifier.fillMaxSize(),
                     ) { page ->
-                        Box(Modifier.fillMaxSize().clipToBounds()) {
-                            when (primaryNavigationTabs[page]) {
-                            Tab.Tracks -> TracksPage(
-                                rows = remember(tracks, trackFocusTarget) {
-                                    val target = trackFocusTarget
-                                    if (target == null || tracks.any { it.id == target.id }) tracks
-                                    else (tracks + target).sortedByDescending(TrackPoint::time)
-                                },
-                                focusTrackId = trackFocusTarget?.id,
-                                preparedTimeline = loaded.timeline,
-                                segments = lifeSegments,
-                                stayEdits = stayUserEdits,
-                                settings = lifeSettings,
-                                topContentPadding = topContentPadding,
-                                onEnablePassive = ::enablePassiveTracking,
-                                onDismissSuggestion = { lifeRepository.setOnboardingSeen(); refresh() },
-                                onOpenStayOverlay = { entry ->
-                                    overlayState = createStayOverlayState(entry)
-                                },
-                                onOpenMovementOverlay = { segments ->
-                                    overlayState = createMovementOverlayState(segments)
-                                },
-                                onOpenSignalGapOverlay = { gap ->
-                                    overlayState = TimelineCardOverlayState.SignalGap(gap.startUtcMillis, gap.endUtcMillis)
-                                },
-                                edit = { navController.navigate("${Routes.TrackEdit}/${it.id}") },
-                                favorite = { track, tier ->
-                                    runCatching { db.setTrackFavoriteTier(track.id, tier) }
-                                        .onSuccess { if (it) refresh() }
-                                        .onFailure { Toast.makeText(context, "收藏更新失败", Toast.LENGTH_SHORT).show() }
-                                        .getOrDefault(false)
-                                },
-                            )
-                            Tab.Checklist -> ChecklistPage(db, destinations, refresh, topContentPadding)
-                            Tab.Qr -> QrPage(
-                                db = db,
-                                qrs = qrs,
-                                destinations = destinations,
-                                topContentPadding = topContentPadding,
-                                refresh = refresh,
-                                edit = { qr -> navController.navigate("${Routes.QrEdit}/${qr.id}") },
-                                present = { qr -> navController.navigate("${Routes.QrPresent}/${qr.id}") },
-                            )
-                            Tab.Me -> Unit
+                        Box(Modifier.fillMaxSize()) {
+                            Column(
+                                Modifier.widthIn(max = PassportSpacing.listMaxWidth)
+                                    .fillMaxSize()
+                                    .align(Alignment.TopCenter)
+                                    .padding(horizontal = PassportSpacing.md),
+                            ) {
+                                when (primaryNavigationTabs[page]) {
+                                Tab.Tracks -> TracksPage(
+                                    rows = remember(tracks, trackFocusTarget) {
+                                        val target = trackFocusTarget
+                                        if (target == null || tracks.any { it.id == target.id }) tracks
+                                        else (tracks + target).sortedByDescending(TrackPoint::time)
+                                    },
+                                    focusTrackId = trackFocusTarget?.id,
+                                    preparedTimeline = loaded.timeline,
+                                    segments = lifeSegments,
+                                    stayEdits = stayUserEdits,
+                                    settings = lifeSettings,
+                                    topContentPadding = topContentPadding,
+                                    onEnablePassive = ::enablePassiveTracking,
+                                    onDismissSuggestion = { lifeRepository.setOnboardingSeen(); refresh() },
+                                    onOpenStayOverlay = { entry ->
+                                        overlayState = createStayOverlayState(entry)
+                                    },
+                                    onOpenMovementOverlay = { segments ->
+                                        overlayState = createMovementOverlayState(segments)
+                                    },
+                                    onOpenSignalGapOverlay = { gap ->
+                                        overlayState = TimelineCardOverlayState.SignalGap(gap.startUtcMillis, gap.endUtcMillis)
+                                    },
+                                    edit = { navController.navigate("${Routes.TrackEdit}/${it.id}") },
+                                    favorite = { track, tier ->
+                                        runCatching { db.setTrackFavoriteTier(track.id, tier) }
+                                            .onSuccess { if (it) refresh() }
+                                            .onFailure { Toast.makeText(context, "收藏更新失败", Toast.LENGTH_SHORT).show() }
+                                            .getOrDefault(false)
+                                    },
+                                )
+                                Tab.Checklist -> ChecklistPage(db, destinations, refresh, topContentPadding)
+                                Tab.Qr -> QrPage(
+                                    db = db,
+                                    qrs = qrs,
+                                    destinations = destinations,
+                                    topContentPadding = topContentPadding,
+                                    refresh = refresh,
+                                    edit = { qr -> navController.navigate("${Routes.QrEdit}/${qr.id}") },
+                                    present = { qr -> navController.navigate("${Routes.QrPresent}/${qr.id}") },
+                                )
+                                Tab.Me -> Unit
+                                }
                             }
                         }
                     }
@@ -1407,6 +1415,7 @@ private fun PassportRootScaffold(
     onAdd: (() -> Unit)? = null,
     addContentDescription: String = "添加",
     navigationPosition: Float? = null,
+    edgeToEdgeContent: Boolean = false,
     content: @Composable (topContentPadding: Dp) -> Unit,
 ) {
     Box(Modifier.fillMaxSize().clearFocusOnTapOutside()) {
@@ -1441,13 +1450,17 @@ private fun PassportRootScaffold(
                     Box(
                         Modifier.fillMaxSize().padding(padding),
                     ) {
-                        Column(
-                            Modifier.widthIn(max = PassportSpacing.listMaxWidth).fillMaxSize()
-                                .align(Alignment.TopCenter)
-                                .padding(horizontal = if (compact) PassportSpacing.md else PassportSpacing.lg)
-                                .clipToBounds(),
-                        ) {
+                        if (edgeToEdgeContent) {
                             content(actionViewportTop + firstContentPadding)
+                        } else {
+                            Column(
+                                Modifier.widthIn(max = PassportSpacing.listMaxWidth).fillMaxSize()
+                                    .align(Alignment.TopCenter)
+                                    .padding(horizontal = if (compact) PassportSpacing.md else PassportSpacing.lg)
+                                    .clipToBounds(),
+                            ) {
+                                content(actionViewportTop + firstContentPadding)
+                            }
                         }
                     }
                 }
@@ -1520,14 +1533,14 @@ private fun PassportRootScaffold(
                         }
                         if (onAdd != null) FloatingActionButton(
                             onClick = onAdd,
-                            modifier = Modifier.size(designTokens.components.primaryNavigationHeight)
+                            modifier = Modifier.size(designTokens.components.compactFabSize)
                                 .border(floatingControlBorder(), CircleShape),
                             shape = CircleShape,
                             elevation = FloatingActionButtonDefaults.elevation(
-                                defaultElevation = designTokens.components.floatingFabDefaultElevation,
-                                pressedElevation = designTokens.components.floatingFabPressedElevation,
-                                focusedElevation = designTokens.components.floatingFabPressedElevation,
-                                hoveredElevation = designTokens.components.floatingFabPressedElevation,
+                                defaultElevation = designTokens.components.compactFabDefaultElevation,
+                                pressedElevation = designTokens.components.compactFabPressedElevation,
+                                focusedElevation = designTokens.components.compactFabPressedElevation,
+                                hoveredElevation = designTokens.components.compactFabPressedElevation,
                             ),
                         ) {
                             Icon(Icons.Default.Add, contentDescription = addContentDescription)
@@ -2419,7 +2432,15 @@ private fun ChecklistPage(
         }
         if (destinations.isEmpty()) {
             item(key = "checklist-empty") {
-                Text("清单还是空的", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = PassportSpacing.md))
+                Text(
+                    "清单还是空的",
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.padding(
+                        start = PassportTokens.content.cardHorizontalPadding,
+                        top = PassportSpacing.md,
+                        end = PassportTokens.content.cardHorizontalPadding,
+                    ),
+                )
             }
         } else {
             fun androidx.compose.foundation.lazy.LazyListScope.destinationGroup(

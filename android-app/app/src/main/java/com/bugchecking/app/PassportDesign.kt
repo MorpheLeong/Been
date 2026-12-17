@@ -114,6 +114,8 @@ data class PassportShapeTokens(
     val screenCornerRadius: Dp,
     val floatingEdgeInset: Dp = PassportSpacing.md,
     val floatingNavigationHeight: Dp = 64.dp,
+    val floatingNavigationContentPadding: Dp = 4.dp,
+    val floatingNavigationItemHeight: Dp = 56.dp,
 ) {
     val cardCornerRadius: Dp = screenCornerRadius
     val fieldCornerRadius: Dp = 16.dp
@@ -122,6 +124,12 @@ data class PassportShapeTokens(
         screenCornerRadius = screenCornerRadius,
         edgeInset = floatingEdgeInset,
         containerHeight = floatingNavigationHeight,
+    )
+    val navigationSelectionCornerRadius: Dp = concentricCornerRadius(
+        screenCornerRadius = floatingNavigationCornerRadius,
+        edgeInset = floatingNavigationContentPadding,
+        containerHeight = floatingNavigationItemHeight,
+        minimumRadius = 12.dp,
     )
     val centeredOverlayCornerRadius: Dp = concentricCornerRadius(
         screenCornerRadius = screenCornerRadius,
@@ -142,7 +150,7 @@ data class PassportShapeTokens(
     )
     val circular = CircleShape
     val full = RoundedCornerShape(percent = 50)
-    val navigationSelectionShape = full
+    val navigationSelectionShape = RoundedCornerShape(navigationSelectionCornerRadius)
 }
 
 internal fun concentricCornerRadius(
@@ -196,7 +204,9 @@ data class PassportComponentTokens(
     val cornerActionSize: Dp = 48.dp,
     val floatingHorizontalInset: Dp = PassportSpacing.md,
     val compactNavigationHeight: Dp = 64.dp,
-    val compactFabSize: Dp = 64.dp,
+    val compactFabSize: Dp = 56.dp,
+    val compactFabDefaultElevation: Dp = 0.dp,
+    val compactFabPressedElevation: Dp = 2.dp,
     val compactNavigationGap: Dp = 8.dp,
     val compactNavigationBottomGap: Dp = 12.dp,
     val compactNavigationContentPadding: Dp = 4.dp,
