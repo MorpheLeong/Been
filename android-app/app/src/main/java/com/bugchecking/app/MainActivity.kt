@@ -1254,6 +1254,13 @@ private fun PassportApp(
             stayRegions = stayRegions,
             stayUserEdits = overlayStayEdits,
             onDismiss = { overlayState = null },
+            manualStayBadge = { segment ->
+                val trackId = segment.manualStayTrackId()
+                if (trackId == null) null else when (tracks.firstOrNull { it.id == trackId }?.entrySource) {
+                    TrackEntrySource.CHECK_IN -> "手动打卡"
+                    else -> "手动补录"
+                }
+            },
             onEditStay = { stayId ->
                 overlayState = null
                 val manualTrackId = manualStayTrackId(stayId)
@@ -2218,73 +2225,92 @@ private fun TracksPage(
                     )
                 }
                 itemsIndexed(day.entries, key = { _, entry -> entry.stableKey }) { index, entry ->
-                    Column(Modifier.fillMaxWidth()) {
+                    val hasAbove = index > 0
+                    if (entry is LifeTimelineEntry.Segment && entry.segment.kind == SegmentKind.MOVEMENT) {
+                        TimelineMovementRunsColumn(
+                            display = entry.display ?: JourneyDisplayEvent(listOf(entry.segment)),
+                            hasEntryAbove = hasAbove,
+                            onRunClick = onOpenMovementOverlay,
+                        )
+                    } else {
                         Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
-                            val railKind = when {
-                                entry is LifeTimelineEntry.SignalGap -> TimelineRailKind.SIGNAL_GAP
-                                entry is LifeTimelineEntry.Segment && entry.segment.kind == SegmentKind.MOVEMENT -> TimelineRailKind.MOVEMENT
-                                else -> TimelineRailKind.NODE
+                            if (entry is LifeTimelineEntry.SignalGap) {
+                                SignalGapTimelineRail()
+                            } else {
+                                StayCapsuleTimelineRail()
                             }
-                            TimelineRail(
-                                kind = railKind,
-                                hasAbove = index > 0,
-                                hasBelow = index < day.entries.lastIndex,
-                            )
                             when (entry) {
                                 is LifeTimelineEntry.SignalGap -> {
                                     SignalGapTimelineRow(
                                         gap = entry,
                                         onClick = { onOpenSignalGapOverlay(entry) },
-                                        modifier = Modifier.weight(1f).padding(vertical = PassportSpacing.xxs),
+                                        modifier = Modifier.weight(1f),
                                     )
                                 }
-                                is LifeTimelineEntry.Segment -> if (entry.segment.kind == SegmentKind.STAY) {
-                                    Card(
-                                        shape = PassportTokens.shapes.cardShape,
-                                        colors = CardDefaults.cardColors(containerColor = primaryPageCardColor()),
-                                        onClick = { onOpenStayOverlay(entry) },
-                                        modifier = Modifier.weight(1f).padding(vertical = PassportSpacing.xxs),
-                                    ) { LifeSegmentContent(entry.segment, entry.stayEdit, entry.display) }
-                                } else {
-                                    Column(Modifier.weight(1f).padding(vertical = PassportSpacing.xxs)) {
-                                        JourneyMovementContent(
-                                            display = entry.display ?: JourneyDisplayEvent(listOf(entry.segment)),
-                                            onRunClick = onOpenMovementOverlay,
-                                        )
+                                is LifeTimelineEntry.Segment -> {
+                                    val fusedTracks = entry.display?.sources
+                                        ?.mapNotNull { it.manualStayTrackId() }
+                                        ?.mapNotNull { id -> rows.firstOrNull { it.id == id } }
+                                        .orEmpty()
+                                    val primaryTrack = fusedTracks.minWithOrNull(
+                                        compareByDescending<TrackPoint> { it.favoriteTier }.thenBy { it.time },
+                                    )
+                                    if (primaryTrack != null) {
+                                        FavoriteTrackCard(
+                                            track = primaryTrack,
+                                            focusHighlighted = fusedTracks.any { it.id == focusedTrackCueId },
+                                            onClick = { onOpenStayOverlay(entry) },
+                                            onFavorite = { tier -> favorite(primaryTrack, tier) },
+                                            modifier = Modifier.weight(1f).padding(vertical = PassportSpacing.xxs),
+                                        ) { _, _ ->
+                                            LifeSegmentContent(
+                                                entry.segment,
+                                                entry.stayEdit,
+                                                entry.display,
+                                                trailingReserve = 56.dp,
+                                            )
+                                        }
+                                    } else {
+                                        Card(
+                                            shape = PassportTokens.shapes.cardShape,
+                                            colors = CardDefaults.cardColors(containerColor = primaryPageCardColor()),
+                                            onClick = { onOpenStayOverlay(entry) },
+                                            modifier = Modifier.weight(1f).padding(vertical = PassportSpacing.xxs),
+                                        ) { LifeSegmentContent(entry.segment, entry.stayEdit, entry.display) }
                                     }
                                 }
                                 is LifeTimelineEntry.CheckIn -> {
-                                val row = entry.track
-                                FavoriteTrackCard(
-                                    track = row,
-                                    focusHighlighted = row.id == focusedTrackCueId,
-                                    onClick = { edit(row) },
-                                    onFavorite = { tier -> favorite(row, tier) },
-                                    modifier = Modifier.weight(1f).padding(vertical = PassportSpacing.xxs),
-                                ) { contentColor, _ ->
-                                    Column(
-                                        Modifier.fillMaxWidth().padding(
-                                            horizontal = PassportTokens.content.cardHorizontalPadding,
-                                            vertical = PassportTokens.content.compactCardVerticalPadding,
-                                        ),
-                                        verticalArrangement = Arrangement.spacedBy(PassportSpacing.xxs),
-                                    ) {
-                                        Text(row.name, style = MaterialTheme.typography.titleMedium, color = contentColor,
-                                            modifier = Modifier.fillMaxWidth(), maxLines = TrackHomeActionTokens.cardTitleMaxLines,
-                                            overflow = TextOverflow.Ellipsis)
-                                        Text(
-                                            buildList {
-                                                add(timeFormat.format(Date(entry.mergedStayStartUtcMillis ?: row.time)))
-                                                val durationMillis = entry.mergedStayDurationMillis
-                                                    ?: row.stayDurationSeconds?.times(1000L)
-                                                durationMillis?.let { add(formatFriendlyDuration(it)) }
-                                            }.joinToString(" · "),
-                                            style = MaterialTheme.typography.bodySmall, color = contentColor.copy(alpha = 0.78f),
-                                            modifier = Modifier.padding(end = 56.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    val row = entry.track
+                                    FavoriteTrackCard(
+                                        track = row,
+                                        focusHighlighted = row.id == focusedTrackCueId,
+                                        onClick = { edit(row) },
+                                        onFavorite = { tier -> favorite(row, tier) },
+                                        modifier = Modifier.weight(1f).padding(vertical = PassportSpacing.xxs),
+                                    ) { contentColor, _ ->
+                                        Column(
+                                            Modifier.fillMaxWidth().padding(
+                                                horizontal = PassportTokens.content.cardHorizontalPadding,
+                                                vertical = PassportTokens.content.compactCardVerticalPadding,
+                                            ),
+                                            verticalArrangement = Arrangement.spacedBy(PassportSpacing.xxs),
+                                        ) {
+                                            Text(row.name, style = MaterialTheme.typography.titleMedium, color = contentColor,
+                                                modifier = Modifier.fillMaxWidth(), maxLines = TrackHomeActionTokens.cardTitleMaxLines,
+                                                overflow = TextOverflow.Ellipsis)
+                                            Text(
+                                                buildList {
+                                                    add(timeFormat.format(Date(entry.mergedStayStartUtcMillis ?: row.time)))
+                                                    val durationMillis = entry.mergedStayDurationMillis
+                                                        ?: row.stayDurationSeconds?.times(1000L)
+                                                    durationMillis?.let { add(formatFriendlyDuration(it)) }
+                                                }.joinToString(" · "),
+                                                style = MaterialTheme.typography.bodySmall, color = contentColor.copy(alpha = 0.78f),
+                                                modifier = Modifier.padding(end = 56.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
                                     }
                                 }
                             }
-                        }
                         }
                     }
                 }

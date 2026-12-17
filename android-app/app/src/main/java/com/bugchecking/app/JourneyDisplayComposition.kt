@@ -68,7 +68,7 @@ private data class DisplayPlaceIdentity(
     val hasExplicitPlace: Boolean get() = placeId != null || canonicalUrl != null || normalizedName != null
 }
 
-private fun normalizePlaceName(name: String?): String? =
+private fun normalizeDisplayPlaceName(name: String?): String? =
     name?.trim()?.takeIf { it.isNotBlank() && it != "停留" }?.lowercase(Locale.ROOT)
 
 private fun segmentPlaceIdentity(
@@ -88,7 +88,7 @@ private fun segmentPlaceIdentity(
     return DisplayPlaceIdentity(
         placeId = edit?.placeId?.trim()?.takeIf(String::isNotBlank),
         canonicalUrl = edit?.canonicalUrl?.trim()?.takeIf(String::isNotBlank),
-        normalizedName = normalizePlaceName(rawName),
+        normalizedName = normalizeDisplayPlaceName(rawName),
         rawName = rawName,
         lat = lat,
         lon = lon,
@@ -156,7 +156,7 @@ internal fun stayMatchesConfirmedCheckIn(
     if (!stayId.hasExplicitPlace) return false
     val trackPlaceId = track.placeId?.trim()?.takeIf(String::isNotBlank)
     val trackCanonicalUrl = track.canonicalUrl?.trim()?.takeIf(String::isNotBlank)
-    val trackName = normalizePlaceName(track.name)
+    val trackName = normalizeDisplayPlaceName(track.name)
     if (stayId.placeId != null && trackPlaceId != null) return stayId.placeId == trackPlaceId
     if (stayId.canonicalUrl != null && trackCanonicalUrl != null) return stayId.canonicalUrl == trackCanonicalUrl
     if (stayId.normalizedName == null || trackName == null || stayId.normalizedName != trackName) return false
@@ -173,7 +173,7 @@ private fun trackPlaceIdentity(track: TrackPoint): DisplayPlaceIdentity {
     return DisplayPlaceIdentity(
         placeId = track.placeId?.trim()?.takeIf(String::isNotBlank),
         canonicalUrl = track.canonicalUrl?.trim()?.takeIf(String::isNotBlank),
-        normalizedName = normalizePlaceName(rawName),
+        normalizedName = normalizeDisplayPlaceName(rawName),
         rawName = rawName,
         lat = if (hasCoords) track.lat else null,
         lon = if (hasCoords) track.lon else null,
@@ -181,10 +181,11 @@ private fun trackPlaceIdentity(track: TrackPoint): DisplayPlaceIdentity {
 }
 
 /**
- * Presentation-only fusion for duration-backed manual stays that sit adjacent (<= 10 min gap)
- * or overlapping with a same-day, same-confirmed-place auto stay. They become transient display
- * stay segments so `composeJourneyDisplay` merges them seamlessly into a single flat stay card
- * while preserving each page's independent edit target (auto -> StayEdit, manual -> TrackEdit).
+ * Presentation-only fusion for manual stays and check-ins (`MANUAL` and `CHECK_IN`) that sit adjacent
+ * (<= 10 min gap when duration-backed, or within +/- 2 min when point-in-time) or overlapping with a
+ * same-day, same-confirmed-place auto stay. They become transient display stay segments so
+ * `composeJourneyDisplay` merges them seamlessly into a single flat stay card while preserving each
+ * page's independent edit target (auto -> StayEdit, manual/check-in -> TrackEdit).
  */
 internal fun materializeFusedManualStays(
     segments: List<JourneySegment>,
@@ -194,13 +195,11 @@ internal fun materializeFusedManualStays(
     regions: Map<String, StayRegion> = emptyMap(),
 ): FusedManualStayBundle {
     if (segments.isEmpty() || tracks.isEmpty()) return FusedManualStayBundle()
-    val candidateTracks = tracks.filter {
-        it.entrySource == TrackEntrySource.MANUAL && (it.stayDurationSeconds ?: 0L) > 0L
-    }
+    val candidateTracks = tracks.filter { trackPlaceIdentity(it).hasExplicitPlace }
     if (candidateTracks.isEmpty()) return FusedManualStayBundle()
 
-    val nonDurationCheckInTimes = tracks.filterNot { it in candidateTracks }.map(TrackPoint::time)
-    val baseStaysByDay = composeJourneyDisplay(segments, edits, nonDurationCheckInTimes, zone, regions)
+    val blockingCheckInTimes = tracks.filterNot { trackPlaceIdentity(it).hasExplicitPlace }.map(TrackPoint::time)
+    val baseStaysByDay = composeJourneyDisplay(segments, edits, blockingCheckInTimes, zone, regions)
         .filter { it.isStay }
         .groupBy { Instant.ofEpochMilli(it.startUtcMillis).atZone(zone).toLocalDate() }
     if (baseStaysByDay.isEmpty()) return FusedManualStayBundle()
@@ -217,17 +216,25 @@ internal fun materializeFusedManualStays(
         if (!trackIdentity.hasExplicitPlace) continue
 
         val dayEndUtc = day.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
-        val rawEnd = track.time + track.stayDurationSeconds!! * 1000L
-        val trackEnd = minOf(dayEndUtc, rawEnd).coerceAtLeast(track.time)
+        val durationSeconds = track.stayDurationSeconds?.takeIf { it > 0L }
+        val trackEnd = if (durationSeconds != null) {
+            minOf(dayEndUtc, track.time + durationSeconds * 1000L).coerceAtLeast(track.time)
+        } else {
+            track.time
+        }
         val matchesAdjacentOrOverlappingStay = dayStays.any { stayEvent ->
             val stayIdentity = eventPlaceIdentity(stayEvent, edits, regions)
             if (!stayIdentity.hasExplicitPlace) return@any false
             if (identitiesConflict(stayIdentity, trackIdentity)) return@any false
-            val withinMergeWindow = track.time <= stayEvent.endUtcMillis + MAX_STAY_MERGE_GAP_MILLIS &&
-                stayEvent.startUtcMillis <= trackEnd + MAX_STAY_MERGE_GAP_MILLIS
+            val withinMergeWindow = if (durationSeconds != null) {
+                track.time <= stayEvent.endUtcMillis + MAX_STAY_MERGE_GAP_MILLIS &&
+                    stayEvent.startUtcMillis <= trackEnd + MAX_STAY_MERGE_GAP_MILLIS
+            } else {
+                track.time in (stayEvent.startUtcMillis - MAX_IGNORE_ABSORB_GAP_MILLIS)..(stayEvent.endUtcMillis + MAX_IGNORE_ABSORB_GAP_MILLIS)
+            }
             val mergeStart = minOf(stayEvent.startUtcMillis, track.time)
             val mergeEnd = maxOf(stayEvent.endUtcMillis, trackEnd)
-            val blockedByCheckIn = nonDurationCheckInTimes.any { it in mergeStart..mergeEnd }
+            val blockedByCheckIn = blockingCheckInTimes.any { it in mergeStart..mergeEnd }
             withinMergeWindow && !blockedByCheckIn
         }
         if (!matchesAdjacentOrOverlappingStay) continue

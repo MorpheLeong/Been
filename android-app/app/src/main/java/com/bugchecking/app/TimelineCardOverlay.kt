@@ -297,6 +297,7 @@ internal fun formatStayOverlayDurationValue(
     edit: StayUserEdit?,
 ): String {
     if (segment.isOngoing) return "停留中"
+    if (segment.startUtcMillis == segment.endUtcMillis && edit?.stayDurationSeconds == null) return "—"
     val startUtc = if (segment.localDate != null) segment.startUtcMillis else edit?.arrivalUtcMillis ?: segment.startUtcMillis
     val durationMillis = edit?.stayDurationSeconds?.times(1000L)
         ?: (segment.endUtcMillis - startUtc).coerceAtLeast(0L)
@@ -374,6 +375,7 @@ internal fun TimelineCardOverlayLayer(
     onIgnoreMovement: (JourneySegment) -> Unit,
     onFillSignalGap: (Long, Long, MotionType) -> Unit = { _, _, _ -> },
     onFillSignalGapAsStay: (Long, Long) -> Unit = { _, _ -> },
+    manualStayBadge: (JourneySegment) -> String? = { if (it.isManualStaySegment()) "手动补录" else null },
     modifier: Modifier = Modifier,
 ) {
     val visible = overlayState != null
@@ -480,6 +482,7 @@ internal fun TimelineCardOverlayLayer(
                     onEditStay = { stayId ->
                         if (visible) onEditStay(stayId)
                     },
+                    manualStayBadge = manualStayBadge,
                 )
             }
         }
@@ -584,6 +587,7 @@ internal fun StayCardOverlayContent(
     pages: List<ResolvedStayOverlayPage>,
     onEditStay: (String) -> Unit,
     modifier: Modifier = Modifier,
+    manualStayBadge: (JourneySegment) -> String? = { if (it.isManualStaySegment()) "手动补录" else null },
 ) {
     val pagerState = rememberPagerState(
         initialPage = 0,
@@ -698,12 +702,15 @@ internal fun StayCardOverlayContent(
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             )
                                         }
-                                    } else if (page.segment.isManualStaySegment()) {
-                                        Text(
-                                            text = "手动补录",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
+                                    } else {
+                                        val badge = manualStayBadge(page.segment)
+                                        if (badge != null) {
+                                            Text(
+                                                text = badge,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
                                     }
                                 }
 

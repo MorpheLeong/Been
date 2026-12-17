@@ -176,6 +176,14 @@ internal object TimelineRailTokens {
     val railWidth: Dp = 36.dp
     val lineWidth: Dp = 2.dp
     val nodeSize: Dp = 12.dp
+    val movementLineWidth: Dp = nodeSize
+    val stayCapsuleWidth: Dp = 16.dp
+    val stayCapsuleVerticalInset: Dp = PassportSpacing.xxs
+    val railSegmentEdgeInset: Dp = 2.dp
+    val movementMinRowHeight: Dp = 48.dp
+    val movementMaxRowHeight: Dp = 300.dp
+    val ongoingTopFadeHeight: Dp = 14.dp
+    const val signalGapRailAlpha: Float = 0.12f
     val gapDashLength: Dp = 4.dp
     val gapDashGap: Dp = 4.dp
     val placeholderDashLength: Dp = 6.dp
@@ -326,6 +334,31 @@ internal fun floatingControlBorderAlpha(darkTheme: Boolean): Float =
 internal val PassportNeonGreen = Color(0xFF53FF9A)
 internal val PassportOnNeonGreen = Color(0xFF00351D)
 internal val PassportDisconnectedGreen = Color(0xFF007A49)
+
+/** Harmonized Been Morandi semantic rail colors for each MotionType (Light & Dark). */
+private val MotionRailLightWalking = Color(0xFF248F61)
+private val MotionRailLightRunning = Color(0xFFC85E4B)
+private val MotionRailLightBicycle = Color(0xFF3B8599)
+private val MotionRailLightVehicle = Color(0xFF6F6685)
+private val MotionRailLightUnknown = Color(0xFF967B81)
+
+private val MotionRailDarkWalking = Color(0xFF52D196)
+private val MotionRailDarkRunning = Color(0xFFF08A75)
+private val MotionRailDarkBicycle = Color(0xFF6BB9CC)
+private val MotionRailDarkVehicle = Color(0xFF9D94B8)
+private val MotionRailDarkUnknown = Color(0xFF78636A)
+
+internal fun motionTypeRailColor(type: MotionType, darkTheme: Boolean): Color = when (type) {
+    MotionType.WALKING -> if (darkTheme) MotionRailDarkWalking else MotionRailLightWalking
+    MotionType.RUNNING -> if (darkTheme) MotionRailDarkRunning else MotionRailLightRunning
+    MotionType.BICYCLE -> if (darkTheme) MotionRailDarkBicycle else MotionRailLightBicycle
+    MotionType.VEHICLE -> if (darkTheme) MotionRailDarkVehicle else MotionRailLightVehicle
+    MotionType.UNKNOWN, MotionType.STILL -> if (darkTheme) MotionRailDarkUnknown else MotionRailLightUnknown
+}
+
+@Composable
+internal fun motionTypeRailColor(type: MotionType): Color =
+    motionTypeRailColor(type = type, darkTheme = isSystemInDarkTheme())
 
 internal fun deviceActionTint(state: DeviceActionState): Color =
     if (state == DeviceActionState.DISCONNECTED) PassportDisconnectedGreen else PassportNeonGreen

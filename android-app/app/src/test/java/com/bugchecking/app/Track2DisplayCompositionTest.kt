@@ -155,12 +155,14 @@ class Track2DisplayCompositionTest {
         val diffDay = composedLifeTimeline(listOf(manual), listOf(autoStay), diffEdits, zone).single()
         assertEquals(2, diffDay.entries.size)
 
-        // Case 3: Same confirmed place -> 1 flat CheckIn entry carrying full stay duration
+        // Case 3: Same confirmed place -> 1 flat Segment entry fusing auto stay + manual check-in
         val sameEdits = mapOf(autoStay.id to edit(autoStay, name = "Manner Coffee", placeId = "place-manner"))
         val sameDay = composedLifeTimeline(listOf(manual), listOf(autoStay), sameEdits, zone).single()
-        val entry = sameDay.entries.single() as LifeTimelineEntry.CheckIn
-        assertEquals(600 * 60_000L, entry.mergedStayStartUtcMillis)
-        assertEquals(90 * 60_000L, entry.mergedStayDurationMillis)
+        val entry = sameDay.entries.single() as LifeTimelineEntry.Segment
+        val display = entry.display!!
+        assertEquals(setOf("stay-1", "manual-stay:1"), display.sources.map { it.id }.toSet())
+        assertEquals(600 * 60_000L, display.startUtcMillis)
+        assertEquals(690 * 60_000L, display.endUtcMillis)
     }
 
     @Test
@@ -231,5 +233,128 @@ class Track2DisplayCompositionTest {
 
         val unmergedDuration = resolveStayDisplayDurationMillis(sub1, edits[sub1.id], null)
         assertEquals(8640 * 1000L, unmergedDuration) // 2h 24m
+    }
+
+    @Test
+    fun checkInWithParenthesizedNameAndNoPlaceIdFusesIntoAutoStay() {
+        val autoStay = stay("stay-cafe", 435, 470) // 07:15 - 07:50
+        val checkInTrack = TrackPoint(
+            id = 10L,
+            requestId = "req-cafe",
+            destinationId = null,
+            name = "栗Cafe（陆家嘴店）",
+            lat = 31.23040,
+            lon = 121.47370,
+            time = 438 * 60_000L, // 07:18
+            accuracy = 12f,
+            entrySource = TrackEntrySource.CHECK_IN,
+            favoriteTier = 2,
+            stayDurationSeconds = 1800L, // 30m
+        )
+        val edits = mapOf(
+            autoStay.id to edit(autoStay, name = "栗Cafe（陆家嘴店）", placeId = null, lat = 31.23040, lon = 121.47370),
+        )
+
+        val day = composedLifeTimeline(listOf(checkInTrack), listOf(autoStay), edits, zone).single()
+        val entry = day.entries.single() as LifeTimelineEntry.Segment
+        val display = entry.display!!
+        assertEquals(setOf("stay-cafe", "manual-stay:10"), display.sources.map { it.id }.toSet())
+        assertEquals(435 * 60_000L, display.startUtcMillis)
+        assertEquals(470 * 60_000L, display.endUtcMillis)
+    }
+
+    @Test
+    fun stayMatchesConfirmedCheckInMatchesParenthesizedNameWithoutPlaceId() {
+        val autoStay = stay("stay-lunch", 720, 795)
+        val checkInTrack = TrackPoint(
+            id = 11L,
+            requestId = "req-lunch",
+            destinationId = null,
+            name = "楼外楼（孤山路店）",
+            lat = 31.23040,
+            lon = 121.47370,
+            time = 725 * 60_000L,
+            accuracy = 12f,
+            entrySource = TrackEntrySource.CHECK_IN,
+            stayDurationSeconds = 3900L,
+        )
+        val edits = mapOf(
+            autoStay.id to edit(autoStay, name = "楼外楼（孤山路店）", placeId = null, lat = 31.23040, lon = 121.47370),
+        )
+
+        assertTrue(stayMatchesConfirmedCheckIn(JourneyDisplayEvent(listOf(autoStay)), checkInTrack, edits))
+    }
+
+    @Test
+    fun pointInTimeCheckInFusesInsideSamePlaceStayAndFormatsDashDuration() {
+        val autoStay = stay("stay-point", 600, 660)
+        val checkInTrack = TrackPoint(
+            id = 12L,
+            requestId = "req-point",
+            destinationId = null,
+            name = "滨江书店",
+            lat = 31.23040,
+            lon = 121.47370,
+            time = 615 * 60_000L,
+            accuracy = 12f,
+            entrySource = TrackEntrySource.CHECK_IN,
+            stayDurationSeconds = null,
+        )
+        val edits = mapOf(
+            autoStay.id to edit(autoStay, name = "滨江书店", placeId = null, lat = 31.23040, lon = 121.47370),
+        )
+
+        val day = composedLifeTimeline(listOf(checkInTrack), listOf(autoStay), edits, zone).single()
+        val entry = day.entries.single() as LifeTimelineEntry.Segment
+        val manualSeg = entry.display!!.sources.single { it.id == "manual-stay:12" }
+        assertEquals(checkInTrack.time, manualSeg.startUtcMillis)
+        assertEquals(checkInTrack.time, manualSeg.endUtcMillis)
+        assertEquals("—", formatStayOverlayDurationValue(manualSeg, entry.display!!.userEdits[manualSeg.id]))
+    }
+
+    @Test
+    fun checkInWithDifferentPlaceNameDoesNotFuseWithAutoStay() {
+        val autoStay = stay("stay-a", 600, 660)
+        val checkInTrack = TrackPoint(
+            id = 13L,
+            requestId = "req-b",
+            destinationId = null,
+            name = "地点B",
+            lat = 31.23040,
+            lon = 121.47370,
+            time = 615 * 60_000L,
+            accuracy = 12f,
+            entrySource = TrackEntrySource.CHECK_IN,
+            stayDurationSeconds = 1800L,
+        )
+        val edits = mapOf(
+            autoStay.id to edit(autoStay, name = "地点A", placeId = null, lat = 31.23040, lon = 121.47370),
+        )
+
+        val day = composedLifeTimeline(listOf(checkInTrack), listOf(autoStay), edits, zone).single()
+        assertEquals(2, day.entries.size)
+    }
+
+    @Test
+    fun pointInTimeCheckInMoreThanTwoMinutesAfterStayDoesNotFuse() {
+        val autoStay = stay("stay-far", 600, 660)
+        val checkInTrack = TrackPoint(
+            id = 14L,
+            requestId = "req-far",
+            destinationId = null,
+            name = "滨江书店",
+            lat = 31.23040,
+            lon = 121.47370,
+            time = 663 * 60_000L, // 3 minutes after stay end
+            accuracy = 12f,
+            entrySource = TrackEntrySource.CHECK_IN,
+            stayDurationSeconds = null,
+        )
+        val edits = mapOf(
+            autoStay.id to edit(autoStay, name = "滨江书店", placeId = null, lat = 31.23040, lon = 121.47370),
+        )
+
+        val day = composedLifeTimeline(listOf(checkInTrack), listOf(autoStay), edits, zone).single()
+        assertEquals(2, day.entries.size)
     }
 }
