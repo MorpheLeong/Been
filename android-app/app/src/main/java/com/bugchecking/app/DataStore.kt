@@ -556,11 +556,28 @@ class PassportDb(context: Context, databaseName: String = "passport.db") :
         tier: Int,
         originalUrl: String?,
         canonicalUrl: String?,
+        allowSameNameBeyondThreshold: Boolean = false,
     ): Boolean {
         require(tier in 0..3)
         val cleanName = truncateUtf8(name.trim(), 100)
         require(cleanName.isNotEmpty())
-        if (savedPlace(id) == null) return false
+        val current = savedPlace(id) ?: return false
+        val normalized = normalizePlaceName(cleanName)
+        if (normalized.isNotEmpty()) {
+            val duplicates = savedPlaces(favoritesOnly = false).filter {
+                it.id != id && normalizePlaceName(it.name) == normalized
+            }
+            if (duplicates.isNotEmpty()) {
+                val hasNearbyDuplicate = duplicates.any {
+                    isValidPlaceCoordinate(current.latitude, current.longitude) &&
+                        isValidPlaceCoordinate(it.latitude, it.longitude) &&
+                        placeDistanceMeters(current.latitude, current.longitude, it.latitude, it.longitude) <= AUTO_PLACE_MATCH_RADIUS_METERS
+                }
+                if (hasNearbyDuplicate || !allowSameNameBeyondThreshold) {
+                    throw IllegalArgumentException("该地点名称已入库")
+                }
+            }
+        }
         prepareBackup()
         val db = writableDatabase
         db.transaction {
@@ -599,7 +616,8 @@ class PassportDb(context: Context, databaseName: String = "passport.db") :
 
     private fun reconcileTrackWithSavedPlace(id: Long) {
         val track = track(id) ?: return
-        val match = findSavedPlaceMatch(track, savedPlaces(favoritesOnly = false)) ?: return
+        val match = findSavedPlaceMatch(track, savedPlaces(favoritesOnly = true)) ?: return
+        if (!shouldApplyReconciledPlaceMatch(track, match)) return
         writableDatabase.execSQL(
             "UPDATE tracks SET saved_place_id=?,favorite_tier=? WHERE id=?",
             arrayOf<Any>(match.place.id, match.place.favoriteTier, id),
@@ -621,17 +639,121 @@ class PassportDb(context: Context, databaseName: String = "passport.db") :
             )
         }
     }
+    @Synchronized fun rememberNamedPlace(
+        name: String?,
+        latitude: Double,
+        longitude: Double,
+        provider: PlaceProvider = PlaceProvider.MANUAL,
+        providerPlaceId: String? = null,
+        originalUrl: String? = null,
+        canonicalUrl: String? = null,
+        timestampUtcMillis: Long = System.currentTimeMillis(),
+        accuracyMeters: Float = 0f,
+        allowSameNameBeyondThreshold: Boolean = false,
+    ): String? {
+        val cleanProviderPlaceId = providerPlaceId?.trim()?.takeIf(String::isNotEmpty)
+        val cleanOriginalUrl = originalUrl?.trim()?.takeIf(String::isNotEmpty)
+        val cleanCanonicalUrl = canonicalUrl?.trim()?.takeIf(String::isNotEmpty)
+        val existingPlaces = savedPlaces(favoritesOnly = false)
+        val action = planPlaceMemoryWrite(
+            name = name,
+            latitude = latitude,
+            longitude = longitude,
+            provider = provider,
+            providerPlaceId = cleanProviderPlaceId,
+            originalUrl = cleanOriginalUrl,
+            canonicalUrl = cleanCanonicalUrl,
+            existingPlaces = existingPlaces,
+            accuracyMeters = accuracyMeters,
+            allowSameNameBeyondThreshold = allowSameNameBeyondThreshold,
+        )
+        val now = System.currentTimeMillis()
+        return when (action) {
+            PlaceMemoryAction.Ignore,
+            is PlaceMemoryAction.ConflictSameNameFar,
+            -> null
+            is PlaceMemoryAction.RefineExisting -> {
+                prepareBackup()
+                val existing = action.existing
+                val updatedAt = maxOf(existing.updatedAt, now)
+                if (action.updateNameAndMetadata) {
+                    val cleanName = truncateUtf8(name!!.trim(), 100)
+                    writableDatabase.execSQL(
+                        """UPDATE places
+                            SET name=?,provider=?,provider_place_id=?,original_url=?,canonical_url=?,lat=?,lon=?,updated_at=?
+                            WHERE id=? AND favorite_tier=0""".trimIndent(),
+                        arrayOf<Any?>(
+                            cleanName,
+                            provider.name,
+                            cleanProviderPlaceId ?: existing.providerPlaceId,
+                            cleanOriginalUrl ?: existing.originalUrl,
+                            cleanCanonicalUrl ?: existing.canonicalUrl,
+                            action.newLatitude,
+                            action.newLongitude,
+                            updatedAt,
+                            existing.id,
+                        ),
+                    )
+                } else {
+                    writableDatabase.execSQL(
+                        "UPDATE places SET lat=?,lon=?,updated_at=? WHERE id=?",
+                        arrayOf<Any>(action.newLatitude, action.newLongitude, updatedAt, existing.id),
+                    )
+                }
+                existing.id
+            }
+            is PlaceMemoryAction.Insert -> {
+                val cleanName = truncateUtf8(action.name, 100)
+                if (cleanName.isEmpty()) return null
+                prepareBackup()
+                val newId = UUID.randomUUID().toString()
+                writableDatabase.insertOrThrow(
+                    "places",
+                    null,
+                    SavedPlace(
+                        id = newId,
+                        name = cleanName,
+                        favoriteTier = 0,
+                        provider = provider,
+                        providerPlaceId = cleanProviderPlaceId,
+                        originalUrl = cleanOriginalUrl,
+                        canonicalUrl = cleanCanonicalUrl,
+                        latitude = latitude,
+                        longitude = longitude,
+                        createdAt = timestampUtcMillis,
+                        updatedAt = now,
+                    ).toContentValues(),
+                )
+                newId
+            }
+        }
+    }
+
     @Synchronized fun hasTrack(requestId: String): Boolean = readableDatabase.rawQuery("SELECT 1 FROM tracks WHERE request_id=?", arrayOf(requestId)).use { it.moveToFirst() }
-    @Synchronized fun updateTrackName(id: Long, name: String) {
+    @Synchronized fun updateTrackName(id: Long, name: String, allowSameNameBeyondThreshold: Boolean = false) {
         require(name.trim().isNotEmpty())
         prepareBackup()
         writableDatabase.execSQL(
             "UPDATE tracks SET name=?,provider=?,resolution_state=? WHERE id=?",
             arrayOf<Any>(name.trim().take(100), PlaceProvider.MANUAL.name, PlaceResolutionState.MANUAL_CONFIRMATION.name, id)
         )
+        track(id)?.let { updated ->
+            rememberNamedPlace(
+                name = updated.name,
+                latitude = updated.lat,
+                longitude = updated.lon,
+                provider = updated.provider,
+                providerPlaceId = updated.placeId,
+                originalUrl = updated.originalUrl,
+                canonicalUrl = updated.canonicalUrl,
+                timestampUtcMillis = updated.time,
+                accuracyMeters = updated.accuracy,
+                allowSameNameBeyondThreshold = allowSameNameBeyondThreshold,
+            )
+        }
         reconcileTrackWithSavedPlace(id)
     }
-    @Synchronized fun updateTrackPlace(id: Long, value: PlaceResolution) {
+    @Synchronized fun updateTrackPlace(id: Long, value: PlaceResolution, allowSameNameBeyondThreshold: Boolean = false) {
         val cleanName = truncateUtf8(value.name?.trim().orEmpty(), 100)
         require(cleanName.isNotEmpty())
         prepareBackup()
@@ -640,6 +762,20 @@ class PassportDb(context: Context, databaseName: String = "passport.db") :
             arrayOf<Any?>(cleanName, value.provider.name, value.address, value.placeId, value.originalUrl,
                 value.canonicalUrl, value.state.name, id)
         )
+        track(id)?.let { updated ->
+            rememberNamedPlace(
+                name = updated.name,
+                latitude = updated.lat,
+                longitude = updated.lon,
+                provider = updated.provider,
+                providerPlaceId = updated.placeId,
+                originalUrl = updated.originalUrl,
+                canonicalUrl = updated.canonicalUrl,
+                timestampUtcMillis = updated.time,
+                accuracyMeters = updated.accuracy,
+                allowSameNameBeyondThreshold = allowSameNameBeyondThreshold,
+            )
+        }
         reconcileTrackWithSavedPlace(id)
     }
     @Synchronized fun enrichTrackFromSystem(id: Long, name: String, address: String?) {
@@ -666,7 +802,7 @@ class PassportDb(context: Context, databaseName: String = "passport.db") :
         prepareBackup()
         writableDatabase.delete("tracks", "id=?", arrayOf(id.toString()))
     }
-    @Synchronized fun addManualTrack(value: ManualTrackDraft): Long {
+    @Synchronized fun addManualTrack(value: ManualTrackDraft, allowSameNameBeyondThreshold: Boolean = false): Long {
         value.requireValid()
         prepareBackup()
         val values = ContentValues().apply {
@@ -686,9 +822,23 @@ class PassportDb(context: Context, databaseName: String = "passport.db") :
             put("entry_source", TrackEntrySource.MANUAL.name)
             if (value.stayDurationSeconds == null) putNull("stay_duration_seconds") else put("stay_duration_seconds", value.stayDurationSeconds)
         }
-        return writableDatabase.insertOrThrow("tracks", null, values).also(::reconcileTrackWithSavedPlace)
+        return writableDatabase.insertOrThrow("tracks", null, values).also { rowId ->
+            rememberNamedPlace(
+                name = value.name,
+                latitude = value.latitude,
+                longitude = value.longitude,
+                provider = value.provider,
+                providerPlaceId = value.placeId,
+                originalUrl = value.originalUrl,
+                canonicalUrl = value.canonicalUrl,
+                timestampUtcMillis = value.time,
+                accuracyMeters = value.accuracy,
+                allowSameNameBeyondThreshold = allowSameNameBeyondThreshold,
+            )
+            reconcileTrackWithSavedPlace(rowId)
+        }
     }
-    @Synchronized fun updateManualTrack(id: Long, value: ManualTrackDraft): Boolean {
+    @Synchronized fun updateManualTrack(id: Long, value: ManualTrackDraft, allowSameNameBeyondThreshold: Boolean = false): Boolean {
         value.requireValid()
         prepareBackup()
         val values = ContentValues().apply {
@@ -711,7 +861,21 @@ class PassportDb(context: Context, databaseName: String = "passport.db") :
             "id=? AND entry_source=?",
             arrayOf(id.toString(), TrackEntrySource.MANUAL.name),
         ).let { updated ->
-            if (updated == 1) reconcileTrackWithSavedPlace(id)
+            if (updated == 1) {
+                rememberNamedPlace(
+                    name = value.name,
+                    latitude = value.latitude,
+                    longitude = value.longitude,
+                    provider = value.provider,
+                    providerPlaceId = value.placeId,
+                    originalUrl = value.originalUrl,
+                    canonicalUrl = value.canonicalUrl,
+                    timestampUtcMillis = value.time,
+                    accuracyMeters = value.accuracy,
+                    allowSameNameBeyondThreshold = allowSameNameBeyondThreshold,
+                )
+                reconcileTrackWithSavedPlace(id)
+            }
             updated == 1
         }
     }

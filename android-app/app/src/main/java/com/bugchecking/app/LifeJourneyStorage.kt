@@ -9,6 +9,22 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.util.UUID
 
+/**
+ * Projects a cross-day `stay_episode_edit` onto an individual daily slice.
+ * Place identity and suppression are shared across the episode, whereas slice-local
+ * arrival time and duration must never bleed from one day's slice into another day's slice.
+ */
+internal fun resolveEpisodeSharedStayEdit(
+    segmentId: String,
+    segmentStartUtcMillis: Long,
+    sharedEpisodeEdit: StayUserEdit,
+    directSliceEdit: StayUserEdit?,
+): StayUserEdit = sharedEpisodeEdit.copy(
+    segmentId = segmentId,
+    arrivalUtcMillis = directSliceEdit?.arrivalUtcMillis ?: segmentStartUtcMillis,
+    stayDurationSeconds = directSliceEdit?.stayDurationSeconds,
+)
+
 internal fun createMovementProposalTables(db: SQLiteDatabase) {
     db.execSQL("CREATE TABLE IF NOT EXISTS movement_proposal AS SELECT * FROM journey_segment WHERE 0")
     db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS idx_movement_proposal_id ON movement_proposal(id)")
@@ -1996,11 +2012,11 @@ class LifeJourneyRepository(private val db: PassportDb) : TimelineRepository, Jo
                 suppressed = cursor.getInt(13) != 0, updatedAtUtcMillis = cursor.getLong(14),
             ))
         } }
-        val episodeBySegment = db.readableDatabase.rawQuery(
-            "SELECT id,episode_id FROM journey_segment WHERE id IN ($placeholders) AND episode_id IS NOT NULL",
+        val segmentMetaById = db.readableDatabase.rawQuery(
+            "SELECT id,episode_id,start_utc FROM journey_segment WHERE id IN ($placeholders) AND episode_id IS NOT NULL",
             segmentIds.toTypedArray(),
-        ).use { cursor -> buildMap { while (cursor.moveToNext()) put(cursor.getString(0), cursor.getString(1)) } }
-        val episodeIds = episodeBySegment.values.toSet()
+        ).use { cursor -> buildMap { while (cursor.moveToNext()) put(cursor.getString(0), cursor.getString(1) to cursor.getLong(2)) } }
+        val episodeIds = segmentMetaById.values.map { it.first }.toSet()
         if (episodeIds.isEmpty()) return direct
         val episodePlaceholders = episodeIds.joinToString(",") { "?" }
         val shared = db.readableDatabase.rawQuery(
@@ -2021,9 +2037,21 @@ class LifeJourneyRepository(private val db: PassportDb) : TimelineRepository, Jo
         } }
         return buildMap {
             segmentIds.forEach { segmentId ->
-                val episodeId = episodeBySegment[segmentId]
-                if (episodeId != null) {
-                    shared[episodeId]?.let { put(segmentId, it.copy(segmentId = segmentId)); return@forEach }
+                val meta = segmentMetaById[segmentId]
+                if (meta != null) {
+                    val (episodeId, segmentStartUtc) = meta
+                    shared[episodeId]?.let { episodeEdit ->
+                        put(
+                            segmentId,
+                            resolveEpisodeSharedStayEdit(
+                                segmentId = segmentId,
+                                segmentStartUtcMillis = segmentStartUtc,
+                                sharedEpisodeEdit = episodeEdit,
+                                directSliceEdit = direct[segmentId],
+                            ),
+                        )
+                        return@forEach
+                    }
                 }
                 direct[segmentId]?.let { put(segmentId, it) }
             }
@@ -2053,6 +2081,8 @@ class LifeJourneyRepository(private val db: PassportDb) : TimelineRepository, Jo
                     remove("segment_id")
                     put("episode_id", episode.first)
                     put("arrival_utc", episode.second)
+                    // Slice durations belong to individual daily slices, never shared across days.
+                    putNull("stay_duration_seconds")
                 }, SQLiteDatabase.CONFLICT_REPLACE)
             }
         }

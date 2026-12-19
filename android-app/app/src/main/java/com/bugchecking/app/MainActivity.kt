@@ -546,6 +546,30 @@ private fun PassportApp(
     val qrs = loaded.qrs
     val tracks = loaded.tracks
     val savedPlaces = loaded.places
+    val allPlaces = loaded.allPlaces
+    var pendingPlaceNameConflict by remember {
+        mutableStateOf<Pair<PlaceNameDistanceConflict, () -> Unit>?>(null)
+    }
+    fun saveWithSameNameGuard(
+        name: String?,
+        latitude: Double,
+        longitude: Double,
+        ignorePlaceId: String? = null,
+        onProceed: (allowSameNameBeyondThreshold: Boolean) -> Unit,
+    ) {
+        val conflict = findSameNameDistanceConflict(
+            name = name,
+            latitude = latitude,
+            longitude = longitude,
+            existingPlaces = allPlaces,
+            ignorePlaceId = ignorePlaceId,
+        )
+        if (conflict != null) {
+            pendingPlaceNameConflict = conflict to { onProceed(true) }
+        } else {
+            onProceed(false)
+        }
+    }
     val profile = loaded.profile
     val volume = loaded.volume
     val screenTimeout = loaded.timeout
@@ -811,7 +835,7 @@ private fun PassportApp(
                                     focusTrackId = trackFocusTarget?.id,
                                     preparedTimeline = loaded.timeline,
                                     segments = lifeSegments,
-                                    stayEdits = stayUserEdits,
+                                    stayEdits = overlayStayEdits,
                                     settings = lifeSettings,
                                     topContentPadding = topContentPadding,
                                     onEnablePassive = ::enablePassiveTracking,
@@ -869,7 +893,7 @@ private fun PassportApp(
                         focusTrackId = trackFocusTarget?.id,
                         preparedTimeline = loaded.timeline,
                         segments = lifeSegments,
-                        stayEdits = stayUserEdits,
+                        stayEdits = overlayStayEdits,
                         settings = lifeSettings,
                         topContentPadding = topContentPadding,
                         onEnablePassive = ::enablePassiveTracking,
@@ -1053,9 +1077,18 @@ private fun PassportApp(
                     visits = remember(place.id, revision, externalRevision) { db.tracksForSavedPlace(place.id) },
                     onBack = { navController.popBackStack() },
                     onSave = { name, tier, originalUrl, canonicalUrl ->
-                        runCatching { db.updateSavedPlace(place.id, name, tier, originalUrl, canonicalUrl) }
-                            .onSuccess { refresh(); navController.popBackStack() }
-                            .onFailure { Toast.makeText(context, "场所保存失败", Toast.LENGTH_LONG).show() }
+                        saveWithSameNameGuard(
+                            name = name,
+                            latitude = place.latitude,
+                            longitude = place.longitude,
+                            ignorePlaceId = place.id,
+                        ) { allowFar ->
+                            runCatching {
+                                db.updateSavedPlace(place.id, name, tier, originalUrl, canonicalUrl, allowFar)
+                            }
+                                .onSuccess { refresh(); navController.popBackStack() }
+                                .onFailure { Toast.makeText(context, it.message ?: "场所保存失败", Toast.LENGTH_LONG).show() }
+                        }
                     },
                     onOpenTrack = { track ->
                         trackFocusTarget = track
@@ -1078,10 +1111,12 @@ private fun PassportApp(
                 initialStayDurationSeconds = pendingManualStayPrefill?.second,
                 onBack = { pendingManualStayPrefill = null; navController.popBackStack() },
                 onSave = { draft ->
-                    db.addManualTrack(draft)
-                    pendingManualStayPrefill = null
-                    refresh()
-                    navController.popBackStack()
+                    saveWithSameNameGuard(draft.name, draft.latitude, draft.longitude) { allowFar ->
+                        db.addManualTrack(draft, allowSameNameBeyondThreshold = allowFar)
+                        pendingManualStayPrefill = null
+                        refresh()
+                        navController.popBackStack()
+                    }
                 },
             )
         }
@@ -1099,9 +1134,11 @@ private fun PassportApp(
                     onDelete = { db.deleteTrack(track.id); refresh(); navController.popBackStack() },
                     onFavorite = { tier -> db.setTrackFavoriteTier(track.id, tier); refresh() },
                     onSave = { draft ->
-                        db.updateManualTrack(track.id, draft)
-                        refresh()
-                        navController.popBackStack()
+                        saveWithSameNameGuard(draft.name, draft.latitude, draft.longitude) { allowFar ->
+                            db.updateManualTrack(track.id, draft, allowSameNameBeyondThreshold = allowFar)
+                            refresh()
+                            navController.popBackStack()
+                        }
                     },
                 )
             } else {
@@ -1112,14 +1149,18 @@ private fun PassportApp(
                     onDelete = { db.deleteTrack(track.id); refresh(); initialMapLink = null; navController.popBackStack() },
                     onFavorite = { tier -> db.setTrackFavoriteTier(track.id, tier); refresh() },
                     onSave = { name ->
-                        db.updateTrackName(track.id, name)
-                        syncTrackName(track.id)
-                        refresh(); initialMapLink = null; navController.popBackStack()
+                        saveWithSameNameGuard(name, track.lat, track.lon) { allowFar ->
+                            db.updateTrackName(track.id, name, allowSameNameBeyondThreshold = allowFar)
+                            syncTrackName(track.id)
+                            refresh(); initialMapLink = null; navController.popBackStack()
+                        }
                     },
                     onApplyPlace = { place ->
-                        db.updateTrackPlace(track.id, place)
-                        syncTrackName(track.id)
-                        refresh(); initialMapLink = null; navController.popBackStack()
+                        saveWithSameNameGuard(place.name, track.lat, track.lon) { allowFar ->
+                            db.updateTrackPlace(track.id, place, allowSameNameBeyondThreshold = allowFar)
+                            syncTrackName(track.id)
+                            refresh(); initialMapLink = null; navController.popBackStack()
+                        }
                     },
                 )
             }
@@ -1131,7 +1172,7 @@ private fun PassportApp(
             val segmentId = entry.arguments?.getString("segmentId")
             val segment = lifeSegments.firstOrNull { it.id == segmentId && it.kind == SegmentKind.STAY }
             val region = segmentId?.let(stayRegions::get)
-            val existing = segmentId?.let(stayUserEdits::get)
+            val existing = segmentId?.let(stayUserEdits::get) ?: segmentId?.let(overlayStayEdits::get)
             if (segment == null || region == null) {
                 LaunchedEffect(Unit) { navController.popBackStack() }
             } else {
@@ -1169,15 +1210,29 @@ private fun PassportApp(
                     deleteDialogDescription = "隐藏后，这段时间会自动并入前后行程或停留，不会影响原始记录。",
                     deleteContentDescription = "忽略此自动停留",
                     onSave = { draft ->
-                        lifeRepository.saveStayUserEdit(StayUserEdit(
-                            segmentId = stayId, name = draft.name, arrivalUtcMillis = draft.time,
-                            latitude = draft.latitude, longitude = draft.longitude, accuracyMeters = draft.accuracy,
-                            provider = draft.provider, address = draft.address, placeId = draft.placeId,
-                            originalUrl = draft.originalUrl, canonicalUrl = draft.canonicalUrl,
-                            resolutionState = draft.resolutionState, stayDurationSeconds = draft.stayDurationSeconds,
-                        ))
-                        refresh()
-                        navController.popBackStack()
+                        saveWithSameNameGuard(draft.name, draft.latitude, draft.longitude) { allowFar ->
+                            lifeRepository.saveStayUserEdit(StayUserEdit(
+                                segmentId = stayId, name = draft.name, arrivalUtcMillis = draft.time,
+                                latitude = draft.latitude, longitude = draft.longitude, accuracyMeters = draft.accuracy,
+                                provider = draft.provider, address = draft.address, placeId = draft.placeId,
+                                originalUrl = draft.originalUrl, canonicalUrl = draft.canonicalUrl,
+                                resolutionState = draft.resolutionState, stayDurationSeconds = draft.stayDurationSeconds,
+                            ))
+                            db.rememberNamedPlace(
+                                name = draft.name,
+                                latitude = draft.latitude,
+                                longitude = draft.longitude,
+                                provider = draft.provider,
+                                providerPlaceId = draft.placeId,
+                                originalUrl = draft.originalUrl,
+                                canonicalUrl = draft.canonicalUrl,
+                                timestampUtcMillis = draft.time,
+                                accuracyMeters = draft.accuracy,
+                                allowSameNameBeyondThreshold = allowFar,
+                            )
+                            refresh()
+                            navController.popBackStack()
+                        }
                     },
                 )
             }
@@ -1317,6 +1372,40 @@ private fun PassportApp(
                 navController.navigate(Routes.TrackCreate) {
                     launchSingleTop = true
                 }
+            },
+        )
+    }
+    pendingPlaceNameConflict?.let { (conflict, onConfirm) ->
+        AlertDialog(
+            onDismissRequest = { pendingPlaceNameConflict = null },
+            title = { Text("地点名称已入库") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(PassportSpacing.xs)) {
+                    Text(
+                        "该地点已入库，入库时的坐标与此次位置坐标超过判定条件，确定要修改吗？",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Text(
+                        "已入库位置与当前位置相距约 ${formatDistance(conflict.distanceMeters)}。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingPlaceNameConflict = null
+                        onConfirm()
+                    },
+                    shape = PassportTokens.shapes.buttonShape,
+                ) { Text("确定修改") }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingPlaceNameConflict = null },
+                    shape = PassportTokens.shapes.buttonShape,
+                ) { Text("取消") }
             },
         )
     }

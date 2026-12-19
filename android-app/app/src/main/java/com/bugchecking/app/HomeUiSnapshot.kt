@@ -17,6 +17,7 @@ internal data class HomeUiSnapshot(
     val gapFills: List<JourneyCorrection> = emptyList(),
     val overlaySegments: List<JourneySegment> = segments,
     val overlayEdits: Map<String, StayUserEdit> = edits,
+    val allPlaces: List<SavedPlace> = places,
 )
 internal data class HomeLoadState(val snapshot: HomeUiSnapshot? = null, val loading: Boolean = true, val failed: Boolean = false)
 internal class ObsoleteHomeLoad : RuntimeException()
@@ -51,7 +52,9 @@ internal fun readHomeUiSnapshot(db: PassportDb, context: android.content.Context
         checkpoint(); val saved = db.tracks()
         val incomingTracks = if (focus == null || saved.any { it.id == focus.id }) saved else (saved + focus).sortedByDescending { it.time }
         val tracks = previous?.tracks?.takeIf { it == incomingTracks } ?: incomingTracks
-        checkpoint(); val places = db.savedPlaces()
+        checkpoint(); val incomingAllPlaces = db.savedPlaces(favoritesOnly = false)
+        val allPlaces = previous?.allPlaces?.takeIf { it == incomingAllPlaces } ?: incomingAllPlaces
+        val places = allPlaces.filter { it.favoriteTier in 1..3 }
         checkpoint(); val profile = db.profile()
         checkpoint(); val volume = db.soundVolume()
         checkpoint(); val timeout = db.screenTimeoutSeconds()
@@ -69,15 +72,26 @@ internal fun readHomeUiSnapshot(db: PassportDb, context: android.content.Context
         val sameInputs = previous != null &&
             previous.zone == zone.id &&
             previous.tracks === tracks &&
+            previous.allPlaces === allPlaces &&
             previous.segments === segments &&
             previous.edits === edits &&
             previous.regions === regions &&
             previous.gapFills === gapFills
+        checkpoint(); val autoMatchedEdits = if (sameInputs) emptyMap() else {
+            synthesizeAutoMatchedStayEdits(segments, edits, regions, allPlaces)
+        }
+        val displayEdits = if (sameInputs) {
+            emptyMap()
+        } else if (autoMatchedEdits.isEmpty()) {
+            edits
+        } else {
+            autoMatchedEdits + edits
+        }
         checkpoint(); val materializedGapFills = if (sameInputs) emptyList() else {
-            materializeGapFillSegments(segments, edits, tracks, gapFills, zone, regions)
+            materializeGapFillSegments(segments, displayEdits, tracks, gapFills, zone, regions)
         }
         checkpoint(); val fusedManualStays = if (sameInputs) FusedManualStayBundle() else {
-            materializeFusedManualStays(segments, edits, tracks, zone, regions)
+            materializeFusedManualStays(segments, displayEdits, tracks, zone, regions)
         }
         val overlaySegments = if (sameInputs) {
             previous!!.overlaySegments
@@ -89,20 +103,20 @@ internal fun readHomeUiSnapshot(db: PassportDb, context: android.content.Context
         val overlayEdits = if (sameInputs) {
             previous!!.overlayEdits
         } else if (fusedManualStays.edits.isEmpty()) {
-            edits
+            displayEdits
         } else {
-            edits + fusedManualStays.edits
+            displayEdits + fusedManualStays.edits
         }
         checkpoint(); val timeline = if (sameInputs) {
             previous!!.timeline
         } else {
-            composedLifeTimeline(tracks, segments, edits, zone, regions, gapFills, materializedGapFills, fusedManualStays)
+            composedLifeTimeline(tracks, segments, displayEdits, zone, regions, gapFills, materializedGapFills, fusedManualStays)
         }
         checkpoint(); val revision = db.dataRevision()
         database.setTransactionSuccessful()
         return HomeUiSnapshot(
             destinations, qrs, tracks, places, profile, volume, timeout, settings, runtime,
-            segments, regions, edits, timeline, revision, zone.id, gapFills, overlaySegments, overlayEdits,
+            segments, regions, edits, timeline, revision, zone.id, gapFills, overlaySegments, overlayEdits, allPlaces,
         )
     } finally { database.endTransaction() }
 }
