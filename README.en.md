@@ -4,53 +4,63 @@
 
 # Been
 
-**A personal place-memory system built with AI Passport and Android.**
+**A local-first Android life-journey app, with AI Passport physical check-in as a lightweight companion bonus.**
 
-I have a habit of checking in and recording the places I visit. For me, those records are more than a location history: they are a way to preserve preferences, routines, and small moments in a form that can be revisited later.
+Been started from a personal habit of logging where I go. It began as a manual check-in tool paired with AI Passport; after a friend reminded me of the classic **Moves** app, I expanded it into an automatic life-journey tracker for daily stays and movements—while keeping AI Passport's one-tap physical check-in as a handy companion feature.
 
-The problem is that location memories are usually scattered across different services. Recording one often means taking out a phone, opening the right app, finding the right page, and completing its workflow. That interruption is easy to postpone and can pull attention away from the moment itself.
+## Features
 
-Been turns AI Passport into a lightweight physical entry point. A short action on the device asks the Android companion to capture one location fix and save it locally. The record can then be reviewed, renamed, organized, and edited on the phone when there is a better time to do so.
+### Life Journey & Main "Tracks" View (Core)
 
-## What is included
+- **Automatic daily tracking:** When Life Journey mode is enabled, Been captures location and activity signals at low power in the background, segments each day into **stays** and **movements** (walking, running, cycling, vehicle), and links overnight cross-day stays cleanly.
+- **Moves-inspired timeline:** A flat daily timeline with Morandi mode-coded colors and nonlinear duration-scaled journey rails. Immutable raw facts stay decoupled from presentation composition, automatically merging brief drift fragments and micro-gaps while supporting in-place mode edits and noise suppression.
+- **Map share-link place completion:** Paste or share links from popular map apps to automatically resolve and fill in place names for stays and check-ins.
+- **Place library (Auto-memory + Favorites):** Two cleanly separated layers—an automatic memory library that silently remembers stays you have named and auto-completes repeat visits (with beyond-threshold duplicate-name prompts and conservative damped coordinate refinement), plus a 1–3 star favorites library for curating places you love.
+- **Supporting tools:** Checklists, QR wallet, and an option to switch back to pure manual check-in mode at any time.
 
-- **AI Passport firmware:** quick check-in, track history, checklist access, QR presentation, and BLE communication.
-- **Android app:** journey timeline, track editor, map view, place library, checklists, QR management, and device sync.
-- **Local-first workflow:** edits remain on the phone until the user explicitly syncs them to AI Passport.
-- **Intentional location capture:** Been records a location when requested instead of continuously tracking in the background.
+### AI Passport Hardware (Companion Bonus)
 
-The Android app is built with Jetpack Compose and Material 3. The device firmware targets the ESP32-C3-based AI Passport and uses ESP-IDF 5.5.3.
+- Triggers a quick phone check-in over a paired BLE link and displays recent tracks, checklists, and QR codes on the pocket screen. All edits stay local on the phone until you explicitly sync to the device.
+
+## Technical Architecture
+
+- **Android (Primary):** Kotlin, Jetpack Compose, Material 3 (enforced via `PassportTokens`), and local SQLite.
+- **Capture & derivation pipeline:** Foreground service, `WorkManager`, Google Play Services (Fused Location & Activity Recognition), and OS Doze/low-power adaptive scheduling. Raw fact tables (`location_sample`, `activity_observation`, `journey_segment`) remain strictly immutable and decoupled from presentation composition.
+- **Utilities:** Shared map-link parsing (jsoup), on-device Google ML Kit OCR, QR generation, and checklist import.
+- **Hardware (Optional companion):** ESP32-C3 AI Passport firmware built with ESP-IDF 5.5.3 and LVGL over a local BLE protocol.
+
+## Current Limitations
+
+- **Android only:** No iOS app yet; automatic tracking relies on Google Play Services (Fused Location & Activity Recognition).
+- **OEM background restrictions:** Aggressive battery managers on some Android skins (e.g., ColorOS, MIUI) can still throttle background sampling unless unrestricted battery usage is granted. Subways, deep indoors, or flights can leave signal gaps.
+- **Indoor drift & place naming:** Weak GPS indoors can still cause occasional drift. Been does not integrate a commercial online POI API; place names rely on Android's system `Geocoder`, shared map-link parsing, or local auto-memory after your first edit.
+- **Map view & health integration incomplete:** The map view is currently on hold and not yet optimized for Life Journey routes; Android Health Connect activity integration is not implemented yet.
+- **No cloud sync:** Data is strictly local; moving devices relies on manual ZIP backup export/import.
 
 ## Privacy
 
-Been has no project-operated account system, analytics backend, or location server. The current data flow is:
+Been operates no backend server or user account system, and includes no advertising, analytics, or crash-reporting SDKs:
 
-- **Local storage:** the Android app stores tracks, places, checklists, QR content, profile data, and settings in its private app storage. The AI Passport stores only content and settings sent to it through the paired BLE connection. Neither side automatically uploads this data to a Been-operated server.
-- **Location:** the phone obtains a location when the user requests a check-in; Been is not designed as a continuous background location tracker. Reverse geocoding uses Android's system `Geocoder`, whose implementation may send coordinates to the geocoding service configured by the device.
-- **Maps:** opening the map loads styles and tiles from [OpenFreeMap](https://openfreemap.org/), using OpenStreetMap-derived data. These requests disclose the requested map area and ordinary network metadata to OpenFreeMap and its delivery providers under the [OpenFreeMap privacy policy](https://openfreemap.org/privacy/).
-- **OCR:** imported images are recognized on-device with the bundled Google ML Kit text-recognition model. Google states that input images and recognition results are not sent to its servers, although ML Kit may send operational and usage metrics as described in its [terms and privacy information](https://developers.google.com/ml-kit/terms).
-- **Device sync:** communication with AI Passport uses a system-paired BLE link. It does not pass through a cloud relay. Data deliberately opened in an external map app, shared, exported, or placed in a user-selected backup folder is handled by the chosen app or storage provider.
-- **Backups:** Android system cloud backup is disabled for Been. User-created backups are ZIP files written to a folder selected through Android's document picker; they are not additionally encrypted by Been, and that folder may itself belong to a cloud provider.
+- **Local storage:** Tracks, raw samples, place library, checklists, QR payloads, and settings live in private app storage with Android cloud backup disabled. Manual ZIP backups are written to a folder you choose without extra encryption from Been (cloud folders remain subject to their provider's rules).
+- **Location & activity:** Continuous low-power capture runs only after you grant permissions and enable Life Journey mode (you can pause or switch to manual mode anytime). Reverse geocoding uses Android's system `Geocoder`, which may send coordinates to your device's configured provider; location and activity recognition rely on Android and Google Play Services.
+- **Maps & external services:** If you open the in-app map page, it loads styles and tiles from [OpenFreeMap](https://openfreemap.org/) under the [OpenFreeMap privacy policy](https://openfreemap.org/privacy/). Image OCR runs on-device via bundled Google ML Kit models; images and results are not uploaded, though ML Kit may send operational metrics under its [terms](https://developers.google.com/ml-kit/terms).
+- **Device sync & external apps:** AI Passport syncs directly over paired local BLE without a cloud relay. Data leaves the app only when you explicitly open an external map, share, or export a backup.
 
-The project does not currently include an advertising SDK, a dedicated analytics SDK, or a crash-reporting SDK. Public screenshots and documentation use fictional place names, anonymized coordinates, and non-geographic sample routes. Real check-in coordinates are preserved as recorded; choosing a nearby place changes only the display name.
+## References & License
 
-## Project origin
+### Inspiration
 
-Been is an independent derivative project built on the open-source [FoloToy AI Passport](https://github.com/FoloToy/ai-passport) hardware platform and board-support foundation. Its product concept, Android companion, interaction design, and custom firmware experience are maintained independently and are not an official FoloToy release.
+- **Moves** (ProtoGeo, 2013–2018): The direct inspiration for upgrading Been into an automatic life-journey tracker, including its color-coded nonlinear journey line and flat stay/movement timeline (conceptual inspiration only; no code reused).
 
-This repository retains the upstream MIT license and copyright notice. See [LICENSE](LICENSE).
+### Upstream & Direct Dependencies
 
-## Open-source software and external services
+- [FoloToy AI Passport](https://github.com/FoloToy/ai-passport): Upstream hardware platform and board-support foundation (MIT License). Been is an independent derivative project and not an official FoloToy release.
+- [AndroidX, Jetpack Compose, Material 3, and WorkManager](https://developer.android.com/jetpack/androidx) (Apache License 2.0).
+- [Google Play Services Location](https://developers.google.com/android/guides/overview) and [Google ML Kit Text Recognition](https://developers.google.com/ml-kit/vision/text-recognition/v2/android) (subject to their respective Google terms).
+- [MapLibre Native](https://github.com/maplibre/maplibre-native) (BSD 2-Clause License); [OpenFreeMap](https://openfreemap.org/) hosted styles and tiles (subject to its [Terms of Service](https://openfreemap.org/tos/)); underlying [OpenStreetMap](https://www.openstreetmap.org/copyright) data (ODbL 1.0, attribution retained).
+- [ESP-IDF](https://github.com/espressif/esp-idf) (primarily Apache License 2.0) and [LVGL](https://github.com/lvgl/lvgl) (MIT License).
+- [Apache POI](https://poi.apache.org/), [ZXing](https://github.com/zxing/zxing), and [Reorderable](https://github.com/Calvin-LL/Reorderable) (Apache License 2.0); [jsoup](https://jsoup.org/) (MIT License).
 
-The main external projects and services used directly by Been are:
+### License
 
-- [FoloToy AI Passport](https://github.com/FoloToy/ai-passport), the upstream hardware and board-support foundation — MIT License.
-- [ESP-IDF](https://github.com/espressif/esp-idf) and Espressif managed components for the firmware — primarily Apache License 2.0; each bundled component retains its own notice.
-- [LVGL](https://github.com/lvgl/lvgl) for the embedded interface — MIT License.
-- [AndroidX, Jetpack Compose, and Material 3](https://developer.android.com/jetpack/androidx) for the Android interface — Apache License 2.0.
-- [MapLibre Native](https://github.com/maplibre/maplibre-native) for map rendering — BSD 2-Clause License.
-- [OpenFreeMap](https://openfreemap.org/) for hosted map styles and tiles — subject to its [Terms of Service](https://openfreemap.org/tos/); underlying [OpenStreetMap](https://www.openstreetmap.org/copyright) data is licensed under ODbL 1.0 and requires attribution.
-- [Google ML Kit Text Recognition](https://developers.google.com/ml-kit/vision/text-recognition/v2/android) for on-device OCR — subject to the Google ML Kit terms.
-- [Apache POI](https://poi.apache.org/), [ZXing](https://github.com/zxing/zxing), and [Reorderable](https://github.com/Calvin-LL/Reorderable) — Apache License 2.0; [jsoup](https://jsoup.org/) — MIT License.
-
-The repository's [MIT License](LICENSE) covers Been's own and adapted project code. Third-party software, services, map data, models, and transitive dependencies remain subject to their respective licenses and terms.
+This repository retains the upstream [MIT License](LICENSE) and copyright notice for Been's own and adapted code. Third-party software, hosted services, map data, and models remain governed by their respective licenses and terms.
